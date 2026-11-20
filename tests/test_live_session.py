@@ -74,6 +74,52 @@ def test_missing_faster_whisper_gives_actionable_message():
     assert "faster-whisper" in str(excinfo.value)
 
 
+def _install_fake_soundcard(monkeypatch, devices, default_speaker_name: str | None):
+    import sys
+    import types
+
+    fake = types.ModuleType("soundcard")
+    fake.all_microphones = lambda include_loopback=False: list(devices)
+
+    def default_speaker():
+        if default_speaker_name is None:
+            raise RuntimeError("no default speaker")
+        return SimpleNamespace(name=default_speaker_name)
+
+    fake.default_speaker = default_speaker
+    monkeypatch.setitem(sys.modules, "soundcard", fake)
+
+
+def test_pick_loopback_index_prefers_the_default_speaker(monkeypatch):
+    from modules.audio_capture import pick_loopback_index
+
+    devices = [
+        SimpleNamespace(name="Microphone (Realtek)", isloopback=False),
+        SimpleNamespace(name="Speakers (Realtek)", isloopback=True),
+        SimpleNamespace(name="Headset Earphone", isloopback=True),
+    ]
+    _install_fake_soundcard(monkeypatch, devices, "Headset Earphone")
+
+    assert pick_loopback_index() == 2
+
+
+def test_pick_loopback_index_ignores_plain_microphones(monkeypatch):
+    from modules.audio_capture import pick_loopback_index
+
+    devices = [
+        SimpleNamespace(name="Microphone (Realtek)", isloopback=False),
+        SimpleNamespace(name="Speakers (Realtek)", isloopback=True),
+    ]
+    _install_fake_soundcard(monkeypatch, devices, None)
+
+    assert pick_loopback_index() == 1
+
+    _install_fake_soundcard(
+        monkeypatch, [SimpleNamespace(name="Microphone", isloopback=False)], None
+    )
+    assert pick_loopback_index() is None
+
+
 def test_session_only_detects_interviewer_questions():
     session = LiveSession(detector=QuestionDetector())
 
