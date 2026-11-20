@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 
 from database.db import get_setting
 from gui.audio_worker import AudioWorker
-from gui.widgets import Card, heading, muted, show_error
+from gui.widgets import Card, heading, muted, show_error, show_info
 from gui.workers import run_task
 from modules.answer_engine import AnswerEngine
 from modules.live_session import CANDIDATE, INTERVIEWER, LiveSession
@@ -93,6 +93,9 @@ class LivePage(QWidget):
         self.job_combo.setMinimumWidth(220)
         controls.addWidget(self.job_combo)
         controls.addStretch(1)
+        self.test_audio_button = QPushButton("Test audio")
+        self.test_audio_button.clicked.connect(self._test_audio)
+        controls.addWidget(self.test_audio_button)
         self.check_button = QPushButton("Check AI")
         self.check_button.clicked.connect(self.check_ai)
         controls.addWidget(self.check_button)
@@ -105,6 +108,9 @@ class LivePage(QWidget):
         self.stop_button.clicked.connect(self._stop_listening)
         controls.addWidget(self.stop_button)
         root.addLayout(controls)
+
+        self.audio_status = muted("Audio: not started")
+        root.addWidget(self.audio_status)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -352,23 +358,66 @@ class LivePage(QWidget):
             self._notify("Answer copied to the clipboard.")
 
     # -------------------------------------------------------------- audio
+    def _device_setting(self, key: str) -> int | None:
+        """Device numbers are optional; an empty or bad value means 'use default'."""
+        try:
+            value = str(get_setting(key) or "").strip()
+        except Exception:  # noqa: BLE001
+            return None
+        if not value:
+            return None
+        try:
+            return int(value)
+        except ValueError:
+            return None
+
+    def _test_audio(self) -> None:
+        """Record two seconds from each source and report what actually happened."""
+        self.test_audio_button.setEnabled(False)
+        self.audio_status.setText("Audio: testing microphone and system audio for 2 seconds ...")
+
+        def work():
+            from modules.audio_capture import probe_audio
+
+            return probe_audio(2.0)
+
+        run_task(
+            self,
+            work,
+            on_success=self._test_audio_done,
+            on_error=self._test_audio_failed,
+        )
+
+    def _test_audio_done(self, report: dict) -> None:
+        self.test_audio_button.setEnabled(True)
+
+        def line(name: str, result: dict, hint: str) -> str:
+            if result.get("ok"):
+                peak = float(result.get("peak") or 0.0)
+                level = "silent" if peak < 0.005 else f"peak {peak:.2f}"
+                return f"{name}: {result.get('device', '')} - {level}. {hint}"
+            return f"{name}: FAILED - {result.get('error', 'unknown error')}"
+
+        summary = "\n\n".join(
+            [
+                line("Microphone", report.get("microphone", {}), "Speak during the test."),
+                line(
+                    "System audio",
+                    report.get("system", {}),
+                    "Play a video during the test.",
+                ),
+            ]
+        )
+        self.audio_status.setText(summary.replace("\n\n", "  |  "))
+        show_info(self, summary, "Audio test")
+
+    def _test_audio_failed(self, message: str) -> None:
+        self.test_audio_button.setEnabled(True)
+        self.audio_status.setText(f"Audio: test failed - {message}")
+        show_error(self, message, "Audio test failed")
+
     def _start_listening(self) -> None:
         if self._audio_worker is not None and self._audio_worker.isRunning():
-            return
-        try:
-            from modules.audio_capture import list_input_devices
-
-            devices = list_input_devices()
-        except Exception as exc:  # noqa: BLE001
-            show_error(
-                self,
-                f"{exc}\n\nYou can still type the question in the box on the left.",
-                "Audio is not available",
-            )
-            return
-
-        if not devices:
-            show_error(self, "No microphone was found.", "Audio is not available")
             return
 
         self._session.clear()
@@ -379,16 +428,25 @@ class LivePage(QWidget):
             model_size=get_setting("stt.model") or "base.en",
             compute_type=get_setting("stt.compute_type") or "int8",
             device=get_setting("stt.device") or "cpu",
+            mic_index=self._device_setting("audio.input_device"),
+            loopback_index=self._device_setting("audio.loopback_device"),
         )
         self._audio_worker.transcript.connect(self._on_transcript)
         self._audio_worker.failed.connect(self._on_audio_failed)
+        self._audio_worker.status.connect(self._on_audio_status)
         self._audio_worker.start()
 
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
+        self.audio_status.setText(
+            "Audio: starting - the speech model loads first, which can take a minute."
+        )
         self._notify(
             "Listening. The first transcription starts once the speech model has loaded."
         )
+
+    def _on_audio_status(self, message: str) -> None:
+        self.audio_status.setText(f"Audio: {message}")
 
     def _stop_listening(self) -> None:
         if self._audio_worker is not None:
@@ -397,6 +455,7 @@ class LivePage(QWidget):
             self._audio_worker = None
         self.start_button.setEnabled(True)
         self.stop_button.setEnabled(False)
+        self.audio_status.setText("Audio: stopped")
         self._notify("Stopped listening.")
 
     def _on_transcript(self, speaker: str, text: str) -> None:
@@ -416,6 +475,7 @@ class LivePage(QWidget):
 
     def _on_audio_failed(self, message: str) -> None:
         self._stop_listening()
+        self.audio_status.setText(f"Audio: {message.splitlines()[0]}")
         show_error(self, message, "Audio stopped")
 
     # ------------------------------------------------------------- cleanup
