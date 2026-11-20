@@ -1,1 +1,1 @@
-__PLACEHOLDER_EXPORT__
+print('placeholder')

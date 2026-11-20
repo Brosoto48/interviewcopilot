@@ -1,1 +1,2 @@
-__PLACEHOLDER_STREAMING__
+fimport sys
+print('placeholder')
