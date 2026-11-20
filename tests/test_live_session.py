@@ -21,10 +21,14 @@ class FakeModel:
         self.pieces = pieces
         self.calls: list[dict] = []
 
-    def transcribe(self, audio, language="en", vad_filter=True, beam_size=1):
-        self.calls.append({"audio": audio, "language": language})
+    def transcribe(self, audio, **options):
+        call = dict(options)
+        call["audio"] = audio
+        self.calls.append(call)
         segments = [SimpleNamespace(text=piece) for piece in self.pieces]
-        return segments, SimpleNamespace(language=language)
+        return segments, SimpleNamespace(
+            language=options.get("language"), duration=0.0, duration_after_vad=0.0
+        )
 
 
 class FakeEngine:
@@ -60,6 +64,33 @@ def test_transcriber_joins_segments_with_a_fake_model():
     assert transcriber.is_loaded is True
     assert transcriber.transcribe_array(object()) == "tell me about your sql work"
     assert model.calls[0]["language"] == "en"
+
+
+def test_transcriber_uses_accuracy_options_and_no_double_vad():
+    model = FakeModel([" hello "])
+    transcriber = Transcriber(model=model, beam_size=5)
+    transcriber.transcribe_array(object(), initial_prompt="previous sentence")
+
+    call = model.calls[0]
+    assert call["beam_size"] == 5
+    # The segmenter already removed silence; a second VAD would eat the start.
+    assert call["vad_filter"] is False
+    assert call["condition_on_previous_text"] is False
+    assert call["initial_prompt"] == "previous sentence"
+    assert call["temperature"] == [0.0, 0.2, 0.4]
+
+
+def test_device_resolution_falls_back_to_cpu_without_cuda(monkeypatch):
+    import modules.transcriber as transcriber_module
+
+    monkeypatch.setattr(transcriber_module, "cuda_available", lambda: False)
+    assert transcriber_module.resolve_device("auto") == ("cpu", "int8")
+    assert transcriber_module.resolve_device("cuda") == ("cpu", "int8")
+    assert transcriber_module.resolve_device("cpu") == ("cpu", "int8")
+
+    monkeypatch.setattr(transcriber_module, "cuda_available", lambda: True)
+    assert transcriber_module.resolve_device("auto") == ("cuda", "float16")
+    assert transcriber_module.resolve_device("cpu") == ("cpu", "int8")
 
 
 def test_transcriber_file_uses_fake_model():
