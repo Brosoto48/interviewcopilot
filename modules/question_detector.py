@@ -94,6 +94,32 @@ def is_question(text: str, min_words: int = 3) -> bool:
     return any(cleaned == starter or cleaned.startswith(starter + " ") for starter in _STARTERS)
 
 
+def starts_like_question(text: str) -> bool:
+    """True when the words look like the beginning of a question."""
+    cleaned = normalize_question(text)
+    if not cleaned:
+        return False
+    return any(cleaned == starter or cleaned.startswith(starter + " ") for starter in _STARTERS)
+
+
+def looks_like_unfinished_question(text: str, min_words: int = 2) -> bool:
+    """A question that was cut in half by a window boundary.
+
+    Recognisers cut audio into windows, so "how do you" arrives without the rest
+    of the sentence. Answering that fragment wastes the AI's time and gives the
+    user a useless answer, so the session holds it until the next window.
+    """
+    if "?" in (text or ""):
+        return False
+    if is_question(text, min_words=min_words):
+        return False
+    cleaned = normalize_question(text)
+    words = cleaned.split()
+    if len(words) < min_words:
+        return False
+    return starts_like_question(cleaned)
+
+
 def classify_question(text: str) -> str:
     lowered = " " + normalize_question(text) + " "
     for category, patterns in _CATEGORY_RULES:
