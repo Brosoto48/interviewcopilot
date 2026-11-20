@@ -1,13 +1,14 @@
 """
-Settings page (shell).
-
-Phase 2 only needs the handful of values used by later phases (AI model, speech
-model, audio capture). The page reads and writes the ``settings`` table, so the
-values are stored in the same database as everything else.
+Settings page.
 
 Editable fields are described by SETTINGS_FIELDS; add a row there and the form
 grows automatically. Values are plain text - the modules that use them validate
 them when they run.
+
+The two audio devices are real pickers instead of text boxes: the microphone list
+comes from sounddevice, the interviewer (loopback) list from soundcard, so a
+Bluetooth headset such as EarFun Air 4 Pro can be chosen by name. An empty value
+means "use whatever Windows has as default".
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -40,8 +42,13 @@ SETTINGS_FIELDS = [
     ("stt.model", "Speech model", "faster-whisper model, e.g. base.en or small.en", "text"),
     ("stt.device", "Speech device", "cpu (safe default) or cuda", "text"),
     ("audio.use_system_audio", "Capture system audio", "Record the interviewer's voice from the PC output", "bool"),
-    ("audio.input_device", "Microphone device", "Leave empty to use the Windows default microphone", "text"),
 ]
+
+# Device numbers are stored as text: "" means the Windows default.
+DEVICE_FIELDS = (
+    ("audio.input_device", "Microphone", "Windows default microphone"),
+    ("audio.loopback_device", "Interviewer audio", "Windows default speakers"),
+)
 
 
 class SettingsPage(QWidget):
@@ -78,7 +85,24 @@ class SettingsPage(QWidget):
             self._editors[key] = editor
             form.addRow(QLabel(label), editor)
 
+        self._device_combos: dict[str, QComboBox] = {}
+        for key, label, default_text in DEVICE_FIELDS:
+            combo = QComboBox()
+            combo.setMinimumWidth(320)
+            combo.addItem(default_text, "")
+            self._device_combos[key] = combo
+            self._editors[key] = combo
+            form.addRow(QLabel(label), combo)
+
         form_card.add_layout(form)
+        form_card.add(
+            muted(
+                "Bluetooth headsets usually appear twice: the 'Hands-Free' entry is the "
+                "microphone, the 'Stereo' entry is the output. If the interviewer side "
+                "stays silent, pick the Stereo entry (or the Windows default) and test "
+                "again on the Live interview page."
+            )
+        )
         form_card.add(divider())
 
         ollama_row = QHBoxLayout()
@@ -86,8 +110,11 @@ class SettingsPage(QWidget):
         self.test_button.clicked.connect(self._test_connection)
         self.download_button = QPushButton("Download model")
         self.download_button.clicked.connect(self._download_model)
+        self.refresh_devices_button = QPushButton("Refresh device list")
+        self.refresh_devices_button.clicked.connect(self._refresh_devices)
         ollama_row.addWidget(self.test_button)
         ollama_row.addWidget(self.download_button)
+        ollama_row.addWidget(self.refresh_devices_button)
         ollama_row.addStretch(1)
         form_card.add_layout(ollama_row)
 
@@ -122,7 +149,54 @@ class SettingsPage(QWidget):
         self.refresh()
 
     # ------------------------------------------------------------------
+    def _input_devices(self) -> list[dict]:
+        try:
+            from modules.audio_capture import list_input_devices
+
+            return list_input_devices()
+        except Exception:  # noqa: BLE001 - no audio support is not fatal here
+            return []
+
+    def _loopback_devices(self) -> list[dict]:
+        try:
+            from modules.audio_capture import list_loopback_devices
+
+            devices = list_loopback_devices()
+        except Exception:  # noqa: BLE001
+            return []
+        return [device for device in devices if device.get("loopback")]
+
+    def _fill_combo(self, combo: QComboBox, default_text: str, devices: list[dict]) -> None:
+        current = combo.currentData()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(default_text, "")
+        for device in devices:
+            combo.addItem(device["name"], str(device["index"]))
+        index = combo.findData("" if current in (None, "") else str(current))
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.blockSignals(False)
+
+    def _populate_devices(self) -> None:
+        self._fill_combo(
+            self._device_combos["audio.input_device"],
+            "Windows default microphone",
+            self._input_devices(),
+        )
+        self._fill_combo(
+            self._device_combos["audio.loopback_device"],
+            "Windows default speakers",
+            self._loopback_devices(),
+        )
+
+    def _refresh_devices(self) -> None:
+        self._populate_devices()
+        microphones = self._device_combos["audio.input_device"].count() - 1
+        outputs = self._device_combos["audio.loopback_device"].count() - 1
+        self._notify(f"Found {microphones} microphone(s) and {outputs} speaker device(s).")
+
     def refresh(self) -> None:
+        self._populate_devices()
         for key, _label, _hint, kind in SETTINGS_FIELDS:
             value = get_setting(key, default=config.DEFAULT_SETTINGS.get(key, ""), db_path=self.db_path)
             editor = self._editors[key]
@@ -130,6 +204,12 @@ class SettingsPage(QWidget):
                 editor.setChecked(str(value).lower() in ("1", "true", "yes", "on"))
             elif isinstance(editor, QLineEdit):
                 editor.setText("" if value is None else str(value))
+
+        for key, _label, _default in DEVICE_FIELDS:
+            combo = self._device_combos[key]
+            value = get_setting(key, default=config.DEFAULT_SETTINGS.get(key, ""), db_path=self.db_path)
+            index = combo.findData(str(value or ""))
+            combo.setCurrentIndex(index if index >= 0 else 0)
 
     def _save(self) -> None:
         try:
@@ -140,6 +220,8 @@ class SettingsPage(QWidget):
                 else:
                     value = editor.text().strip()
                 set_setting(key, value, db_path=self.db_path)
+            for key, _label, _default in DEVICE_FIELDS:
+                set_setting(key, str(self._device_combos[key].currentData() or ""), db_path=self.db_path)
         except Exception as exc:  # noqa: BLE001
             show_error(self, str(exc), "Could not save settings")
             return
@@ -211,6 +293,8 @@ class SettingsPage(QWidget):
                 editor.setChecked(str(default).lower() == "true")
             elif isinstance(editor, QLineEdit):
                 editor.setText(default)
+        for key, _label, _default in DEVICE_FIELDS:
+            self._device_combos[key].setCurrentIndex(0)
         self._notify("Defaults loaded - click Save settings to store them.")
 
     def _open_data_folder(self) -> None:
