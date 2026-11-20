@@ -4,8 +4,9 @@ name: Build Windows app
 #   1. installs dependencies
 #   2. runs the test suite
 #   3. packages with PyInstaller
-#   4. checks the packaged .exe works without Python (cleared PATH, self-test)
-#   5. builds the Inno Setup installer and installs/uninstalls it silently
+#   4. checks the packaged .exe works without Python (scripts/ci_check_packaged_exe.ps1)
+#   5. builds the Inno Setup installer and installs/runs/uninstalls it
+#      (scripts/ci_check_installer.ps1)
 #   6. builds the portable ZIP
 #   7. uploads both files as a downloadable artifact (and a Release on tags)
 
@@ -57,26 +58,7 @@ jobs:
         run: pyinstaller --noconfirm InterviewCopilot.spec
 
       - name: Check the packaged exe works without Python
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $exe = Join-Path $PWD "dist\InterviewCopilot\InterviewCopilot.exe"
-          if (-not (Test-Path $exe)) { throw "Packaged exe not found at $exe" }
-
-          # Remove Python from PATH and clear Python env vars: a frozen build must
-          # not depend on the interpreter that built it.
-          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-          $env:PYTHONHOME = ""
-          $env:PYTHONPATH = ""
-          $env:QT_QPA_PLATFORM = "offscreen"
-          $env:INTERVIEWCOPILOT_DATA_DIR = Join-Path $env:RUNNER_TEMP "smoke-data"
-
-          $report = Join-Path $env:RUNNER_TEMP "self-test.json"
-          & $exe --self-test --self-test-output $report
-          $code = $LASTEXITCODE
-          if (Test-Path $report) { Get-Content $report }
-          if ($code -ne 0) { throw "Packaged exe self-test failed (exit $code)" }
-          Write-Host "Packaged exe self-test passed without Python on PATH."
+        run: pwsh -File scripts/ci_check_packaged_exe.ps1
 
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
@@ -98,30 +80,7 @@ jobs:
           }
 
       - name: Install, run and uninstall the built installer
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $target = Join-Path $env:RUNNER_TEMP "installed-app"
-          $setup = Join-Path $PWD "dist\InterviewCopilot_Setup.exe"
-
-          Start-Process -FilePath $setup -Wait -ArgumentList `
-            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$target"
-          $installedExe = Join-Path $target "InterviewCopilot.exe"
-          if (-not (Test-Path $installedExe)) { throw "Installed exe missing" }
-
-          $env:QT_QPA_PLATFORM = "offscreen"
-          $env:INTERVIEWCOPILOT_DATA_DIR = Join-Path $env:RUNNER_TEMP "installed-data"
-          $installedReport = Join-Path $env:RUNNER_TEMP "installed-self-test.json"
-          & $installedExe --self-test --self-test-output $installedReport
-          if ($LASTEXITCODE -ne 0) { throw "Installed app self-test failed" }
-          Get-Content $installedReport
-
-          $uninstaller = Get-ChildItem $target -Filter "unins*.exe" | Select-Object -First 1
-          if (-not $uninstaller) { throw "Uninstaller missing" }
-          Start-Process -FilePath $uninstaller.FullName -Wait -ArgumentList `
-            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
-          if (Test-Path $installedExe) { throw "Uninstall left the app behind" }
-          Write-Host "Installer install -> run -> uninstall verified."
+        run: pwsh -File scripts/ci_check_installer.ps1
 
       - name: Build the portable ZIP
         shell: pwsh
