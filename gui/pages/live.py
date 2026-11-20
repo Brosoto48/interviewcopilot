@@ -1,12 +1,15 @@
 """
 Live interview page.
 
-Left: the transcript, plus a box where you can type a question by hand (useful
-before the audio side is set up, and for testing).
-Right: the detected question, the streaming suggested answer and the resume/job
-excerpts the answer was built from.
+Left: the transcript (finalised lines with timestamps) plus a line showing what
+is being decoded right now, and a box to type a question by hand.
+Right: the detected question, the streaming suggested answer, the answer format
+selector and the resume/job excerpts the answer was built from.
 
-Audio and the AI both run on background threads; tokens arrive as Qt signals.
+Audio and the AI both run on background threads, so the window never freezes:
+capture threads fill a queue, one worker transcribes complete sentences, and
+tokens arrive as Qt signals.
+
 Everything is optional - without a microphone you can still type, and without
 Ollama the page explains what to do instead of hanging.
 """
@@ -14,11 +17,13 @@ Ollama the page explains what to do instead of hanging.
 from __future__ import annotations
 
 import threading
+from datetime import datetime
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -30,19 +35,28 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from database.db import get_setting
+from database.db import get_setting, set_setting
 from gui.audio_worker import AudioWorker
 from gui.widgets import Card, heading, muted, show_error, show_info
 from gui.workers import run_task
-from modules.answer_engine import AnswerEngine
-from modules.live_session import CANDIDATE, INTERVIEWER, LiveSession
+from modules.answer_engine import ANSWER_FORMATS, DEFAULT_ANSWER_FORMAT, AnswerEngine
+from modules.live_session import INTERVIEWER, LiveSession
 from modules.ollama_client import OllamaClient
+from modules.streaming import format_timestamp
+from modules.transcript_export import export as export_transcript
 
 
 class _AnswerSignals(QObject):
     token = Signal(str)
     done = Signal(str)
     failed = Signal(str)
+
+
+def _as_bool(value: str | None, default: bool = True) -> bool:
+    text = (value or "").strip().lower()
+    if not text:
+        return default
+    return text in ("1", "true", "yes", "on")
 
 
 class LivePage(QWidget):
@@ -78,6 +92,10 @@ class LivePage(QWidget):
             muted("Listen, detect the question, and get a grounded answer you can say out loud.")
         )
         header.addLayout(titles, 1)
+        self.capture_chip = QLabel("IDLE")
+        self.capture_chip.setObjectName("Chip")
+        self.capture_chip.setToolTip("Transcription state")
+        header.addWidget(self.capture_chip, 0, Qt.AlignmentFlag.AlignTop)
         self.ai_chip = QLabel("AI: not checked")
         self.ai_chip.setObjectName("Chip")
         header.addWidget(self.ai_chip, 0, Qt.AlignmentFlag.AlignTop)
@@ -86,12 +104,22 @@ class LivePage(QWidget):
         controls = QHBoxLayout()
         controls.addWidget(muted("Resume"), 0)
         self.resume_combo = QComboBox()
-        self.resume_combo.setMinimumWidth(200)
+        self.resume_combo.setMinimumWidth(180)
         controls.addWidget(self.resume_combo)
         controls.addWidget(muted("Job"), 0)
         self.job_combo = QComboBox()
-        self.job_combo.setMinimumWidth(220)
+        self.job_combo.setMinimumWidth(180)
         controls.addWidget(self.job_combo)
+        controls.addWidget(muted("Answers as"), 0)
+        self.format_combo = QComboBox()
+        self.format_combo.setMinimumWidth(210)
+        for key, spec in ANSWER_FORMATS.items():
+            self.format_combo.addItem(spec["label"], key)
+        self.format_combo.setToolTip(
+            "How the suggested answer is written. It is sent to the AI with every question."
+        )
+        self.format_combo.currentIndexChanged.connect(lambda *_: self._save_format())
+        controls.addWidget(self.format_combo)
         controls.addStretch(1)
         self.test_audio_button = QPushButton("Test audio")
         self.test_audio_button.clicked.connect(self._test_audio)
@@ -130,6 +158,28 @@ class LivePage(QWidget):
             "Start listening to fill this in, or type a question below."
         )
         card.add(self.transcript_box, 1)
+
+        # Text still being decoded: shown separately so it is never mistaken
+        # for a finished sentence.
+        self.partial_label = muted("")
+        self.partial_label.setWordWrap(True)
+        card.add(self.partial_label)
+
+        self.progress_label = muted("Idle - nothing is being captured.")
+        card.add(self.progress_label)
+
+        transcript_actions = QHBoxLayout()
+        self.copy_transcript_button = QPushButton("Copy transcript")
+        self.copy_transcript_button.clicked.connect(self._copy_transcript)
+        self.export_txt_button = QPushButton("Export TXT")
+        self.export_txt_button.clicked.connect(lambda: self._export_transcript("txt"))
+        self.export_docx_button = QPushButton("Export DOCX")
+        self.export_docx_button.clicked.connect(lambda: self._export_transcript("docx"))
+        transcript_actions.addWidget(self.copy_transcript_button)
+        transcript_actions.addWidget(self.export_txt_button)
+        transcript_actions.addWidget(self.export_docx_button)
+        transcript_actions.addStretch(1)
+        card.add_layout(transcript_actions)
 
         manual_row = QHBoxLayout()
         self.manual_edit = QLineEdit()
@@ -205,6 +255,30 @@ class LivePage(QWidget):
         self.job_combo.setCurrentIndex(index if index >= 0 else 0)
         self.job_combo.blockSignals(False)
 
+        self._load_format()
+
+    def _load_format(self) -> None:
+        try:
+            value = get_setting("answer.format") or DEFAULT_ANSWER_FORMAT
+        except Exception:  # noqa: BLE001 - settings are optional here
+            value = DEFAULT_ANSWER_FORMAT
+        index = self.format_combo.findData(value)
+        self.format_combo.blockSignals(True)
+        self.format_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.format_combo.blockSignals(False)
+
+    def _save_format(self) -> None:
+        key = self.format_combo.currentData() or DEFAULT_ANSWER_FORMAT
+        try:
+            set_setting("answer.format", str(key))
+        except Exception as exc:  # noqa: BLE001
+            self._notify(f"Could not save the answer format: {exc}")
+            return
+        self._notify(f"Answers will be written as: {self.format_combo.currentText()}.")
+
+    def answer_format(self) -> str:
+        return str(self.format_combo.currentData() or DEFAULT_ANSWER_FORMAT)
+
     # ------------------------------------------------------------- AI state
     def _client(self) -> OllamaClient:
         return OllamaClient(
@@ -272,6 +346,7 @@ class LivePage(QWidget):
             job_text=job.get("text") or "",
             temperature=temperature,
             num_ctx=num_ctx,
+            answer_format=self.answer_format(),
         )
 
     # -------------------------------------------------------------- actions
@@ -281,7 +356,7 @@ class LivePage(QWidget):
             return
         self.manual_edit.clear()
         detected = self._session.add_transcript(text, INTERVIEWER)
-        self._append_transcript(INTERVIEWER, text)
+        self._render_transcript()
         self._analyse((detected or {}).get("question", text))
 
     def _analyse(self, question: str) -> None:
@@ -357,6 +432,36 @@ class LivePage(QWidget):
             QApplication.clipboard().setText(text)
             self._notify("Answer copied to the clipboard.")
 
+    # ---------------------------------------------------------- transcript io
+    def _copy_transcript(self) -> None:
+        text = self._session.transcript_text().strip()
+        if not text:
+            self._notify("The transcript is still empty.")
+            return
+        QApplication.clipboard().setText(text)
+        self._notify("Transcript copied to the clipboard.")
+
+    def _export_transcript(self, kind: str) -> None:
+        if not self._session.lines:
+            self._notify("There is nothing to export yet.")
+            return
+        default_name = f"interview_transcript_{datetime.now().strftime('%Y%m%d_%H%M')}.{kind}"
+        path, _filter = QFileDialog.getSaveFileName(
+            self,
+            "Export transcript",
+            default_name,
+            "Word document (*.docx)" if kind == "docx" else "Text file (*.txt)",
+        )
+        if not path:
+            return
+        title = f"Interview transcript - {datetime.now().strftime('%d %b %Y %H:%M')}"
+        try:
+            export_transcript(path, self._session, title=title)
+        except Exception as exc:  # noqa: BLE001
+            show_error(self, f"Could not export the transcript:\n{exc}", "Export failed")
+            return
+        self._notify(f"Transcript exported to {path}")
+
     # -------------------------------------------------------------- audio
     def _device_setting(self, key: str) -> int | None:
         """Device numbers are optional; an empty or bad value means 'use default'."""
@@ -370,6 +475,13 @@ class LivePage(QWidget):
             return int(value)
         except ValueError:
             return None
+
+    def _number_setting(self, key: str, default, kind=float):  # noqa: ANN001, ANN201
+        """Read a numeric setting without crashing on a typo."""
+        try:
+            return kind(get_setting(key) or default)
+        except (TypeError, ValueError):
+            return default
 
     def _test_audio(self) -> None:
         """Record two seconds from each source and report what actually happened."""
@@ -422,63 +534,102 @@ class LivePage(QWidget):
 
         self._session.clear()
         self.transcript_box.clear()
+        self.partial_label.setText("")
         self._audio_worker = AudioWorker(
-            use_system_audio=(get_setting("audio.use_system_audio") or "true").lower()
-            in ("1", "true", "yes", "on"),
-            model_size=get_setting("stt.model") or "base.en",
-            compute_type=get_setting("stt.compute_type") or "int8",
-            device=get_setting("stt.device") or "cpu",
+            use_system_audio=_as_bool(get_setting("audio.use_system_audio")),
+            model_size=get_setting("stt.model") or "small.en",
+            compute_type=get_setting("stt.compute_type") or "auto",
+            device=get_setting("stt.device") or "auto",
+            beam_size=self._number_setting("stt.beam_size", 5, int),
+            language=get_setting("stt.language") or "en",
             mic_index=self._device_setting("audio.input_device"),
             loopback_index=self._device_setting("audio.loopback_device"),
+            block_seconds=self._number_setting("audio.block_seconds", 0.25, float),
         )
         self._audio_worker.transcript.connect(self._on_transcript)
+        self._audio_worker.partial.connect(self._on_partial)
         self._audio_worker.failed.connect(self._on_audio_failed)
         self._audio_worker.status.connect(self._on_audio_status)
+        self._audio_worker.stats.connect(self._on_stats)
         self._audio_worker.start()
 
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
+        self.capture_chip.setText("STARTING")
         self.audio_status.setText(
-            "Audio: starting - the speech model loads first, which can take a minute."
+            "Audio: starting - audio is already being buffered while the speech model loads."
         )
-        self._notify(
-            "Listening. The first transcription starts once the speech model has loaded."
-        )
+        self._notify("Listening. Buffered audio is transcribed as soon as the model is ready.")
 
     def _on_audio_status(self, message: str) -> None:
         self.audio_status.setText(f"Audio: {message}")
 
-    def _stop_listening(self) -> None:
-        if self._audio_worker is not None:
-            self._audio_worker.stop()
-            self._audio_worker.wait(3000)
-            self._audio_worker = None
+    def _stop_listening(self, wait_ms: int = 30000) -> None:
+        worker = self._audio_worker
+        if worker is not None:
+            self.audio_status.setText("Audio: finishing the buffered audio ...")
+            worker.stop()
+            # Saving buffered speech matters more than stopping instantly, so we
+            # wait for the tail instead of killing the thread. A thread that is
+            # still running is kept referenced, never garbage collected alive.
+            if worker.wait(wait_ms):
+                self._audio_worker = None
         self.start_button.setEnabled(True)
         self.stop_button.setEnabled(False)
+        self.capture_chip.setText("STOPPED")
+        self.partial_label.setText("")
         self.audio_status.setText("Audio: stopped")
         self._notify("Stopped listening.")
 
-    def _on_transcript(self, speaker: str, text: str) -> None:
-        self._append_transcript(speaker, text)
-        detected = self._session.add_transcript(text, speaker)
+    def _on_partial(self, speaker: str, text: str) -> None:
+        label = "Interviewer" if speaker == INTERVIEWER else "You"
+        cleaned = " ".join((text or "").split())
+        self.partial_label.setText(f"Decoding ({label}): {cleaned}" if cleaned else "")
+
+    def _on_stats(self, stats: dict) -> None:
+        state = str(stats.get("state") or "IDLE")
+        self.capture_chip.setText(state)
+        backlog = float(stats.get("backlog_seconds") or 0.0)
+        factor = float(stats.get("realtime_factor") or 0.0)
+        buffered = float(stats.get("buffered_seconds") or 0.0)
+        dropped = float(stats.get("dropped_seconds") or 0.0)
+        parts = [
+            f"Transcribed {format_timestamp(stats.get('processed_seconds'))} of audio",
+            f"{factor:.1f}x realtime" if factor else "measuring speed",
+            f"{backlog:.0f}s waiting in the queue",
+            f"{buffered:.1f}s being recorded",
+        ]
+        if dropped:
+            parts.append(f"{dropped:.0f}s could not be transcribed")
+        self.progress_label.setText("  |  ".join(parts))
+        self.capture_chip.setToolTip(
+            "LIVE = keeping up, PROCESSING = slightly behind, "
+            "FALLING BEHIND = audio is being kept but text will lag. "
+            "Choose a smaller speech model in Settings if this persists."
+        )
+
+    def _on_transcript(self, speaker: str, text: str, start: float) -> None:
+        detected = self._session.add_transcript(text, speaker, start=start)
+        # Redraw from the session: a fragment that was held back is replaced by
+        # the complete sentence instead of being shown twice.
+        self._render_transcript()
         if detected is not None:
             self._analyse(detected["question"])
 
-    def _append_transcript(self, speaker: str, text: str) -> None:
-        label = "Interviewer" if speaker == INTERVIEWER else "You"
-        existing = self.transcript_box.toPlainText()
-        prefix = "\n" if existing else ""
-        self.transcript_box.setPlainText(f"{existing}{prefix}{label}: {text}")
-        self.transcript_box.verticalScrollBar().setValue(
-            self.transcript_box.verticalScrollBar().maximum()
-        )
+    def _render_transcript(self) -> None:
+        self.transcript_box.setPlainText(self._session.transcript_text())
+        scrollbar = self.transcript_box.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
 
     def _on_audio_failed(self, message: str) -> None:
-        self._stop_listening()
+        self._stop_listening(wait_ms=5000)
+        self.capture_chip.setText("STOPPED")
         self.audio_status.setText(f"Audio: {message.splitlines()[0]}")
         show_error(self, message, "Audio stopped")
 
     # ------------------------------------------------------------- cleanup
     def shutdown(self) -> None:
         self._stop_answer()
-        self._stop_listening()
+        # Do not hang the window for 30 s while closing, but still try to save
+        # the buffered tail of the conversation.
+        self._stop_listening(wait_ms=8000)
