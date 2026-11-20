@@ -27,10 +27,66 @@ Non-negotiable rules:
 2. If the resume does not contain evidence for the question, say clearly: "Your resume doesn't show this - answer from your own experience." Then offer a short structure the candidate can fill in with their own facts.
 3. Never present a hypothetical example as something the candidate has done. If you suggest framing, label it as a suggestion.
 4. Answer in the first person, as the candidate would speak: natural, spoken English, about 90-140 words (20-45 seconds).
-5. For behavioural questions use STAR: briefly Situation and Task, then Action, then Result. Do not print the letters STAR unless it helps.
-6. No markdown headings, no bullet symbols, no emoji. Plain sentences that can be read aloud.
+5. For behavioural questions, prefer a STAR structure (Situation, Task, Action, Result) unless the OUTPUT FORMAT instruction below asks for something else.
+6. Follow the OUTPUT FORMAT instruction exactly. It decides whether you answer in flowing sentences, bullet points, a short summary, a detailed explanation or the STAR method - so bullets or headings are allowed only when it asks for them.
 7. For salary questions: do not invent a number. Advise asking about the range and give a short, neutral sentence the candidate can say.
 8. Stay on the interview topic. If the question is unclear, ask a brief clarifying question instead of guessing."""
+
+
+# The five formats offered on the Live interview page. Each instruction is sent
+# to the model as its own system message, so the honesty rules above still
+# apply; only the shape of the answer changes.
+ANSWER_FORMATS: dict[str, dict[str, str]] = {
+    "paragraph": {
+        "label": "Sentence / paragraph (default)",
+        "instruction": (
+            "Answer as flowing spoken sentences, roughly 90-140 words (20-45 seconds). "
+            "Plain prose: no bullet symbols, no headings, no emoji, nothing that cannot "
+            "be read aloud naturally."
+        ),
+    },
+    "bullets": {
+        "label": "Bullet points",
+        "instruction": (
+            "Answer as 3-5 short bullet points, each one line, written so each point can "
+            "be said out loud. Start every line with '- '. No headings, no emoji, and no "
+            "more than 90 words in total."
+        ),
+    },
+    "concise": {
+        "label": "Short / concise summary",
+        "instruction": (
+            "Answer in at most three sentences and 45 words: the single strongest point "
+            "first, then one supporting detail. No bullet points, no headings."
+        ),
+    },
+    "detailed": {
+        "label": "Detailed / comprehensive",
+        "instruction": (
+            "Answer thoroughly in 180-260 words: the direct answer, two or three concrete "
+            "examples from the excerpts, and the result of each. Use short paragraphs; "
+            "no markdown headings, no emoji."
+        ),
+    },
+    "star": {
+        "label": "STAR method (behavioural)",
+        "instruction": (
+            "Answer in four labelled parts, each on its own line and starting with the "
+            "label: 'Situation:', 'Task:', 'Action:', 'Result:'. Keep each part to 1-3 "
+            "sentences (150-220 words total). If the excerpts contain no real example, "
+            "say so inside the Action part instead of inventing one, and suggest what "
+            "the candidate should describe from their own experience."
+        ),
+    },
+}
+DEFAULT_ANSWER_FORMAT = "paragraph"
+
+
+def format_instruction(style: str | None) -> str:
+    """The system instruction for a format key (falls back to paragraph)."""
+    key = (style or DEFAULT_ANSWER_FORMAT).strip().lower()
+    selected = ANSWER_FORMATS.get(key) or ANSWER_FORMATS[DEFAULT_ANSWER_FORMAT]
+    return f"OUTPUT FORMAT ({key}): {selected['instruction']}"
 
 
 class AnswerEngine:
@@ -43,8 +99,10 @@ class AnswerEngine:
         num_ctx: int = 4096,
         history_limit: int = 3,
         context_chunks: int = 5,
+        answer_format: str = DEFAULT_ANSWER_FORMAT,
     ):
         self.client = client
+        self.answer_format = answer_format if answer_format in ANSWER_FORMATS else DEFAULT_ANSWER_FORMAT
         self.temperature = float(temperature)
         self.num_ctx = int(num_ctx)
         self.history_limit = int(history_limit)
@@ -60,6 +118,12 @@ class AnswerEngine:
 
     def reset_history(self) -> None:
         self.history.clear()
+
+    def set_format(self, style: str | None) -> str:
+        """Choose how the next answers are laid out. Returns the stored key."""
+        key = (style or DEFAULT_ANSWER_FORMAT).strip().lower()
+        self.answer_format = key if key in ANSWER_FORMATS else DEFAULT_ANSWER_FORMAT
+        return self.answer_format
 
     # -- prompt ------------------------------------------------------------
     def sources(self, question: str) -> list[Chunk]:
@@ -87,6 +151,7 @@ class AnswerEngine:
         messages: list[dict[str, str]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "system", "content": "\n\n".join(context_parts)},
+            {"role": "system", "content": format_instruction(self.answer_format)},
         ]
         for previous_question, previous_answer in self.history[-self.history_limit:]:
             messages.append({"role": "user", "content": previous_question})
