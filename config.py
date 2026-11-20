@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "InterviewCopilot"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 PORTABLE_MARKER = "portable.txt"
 
 
@@ -67,16 +67,35 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ai.ollama_host": "http://127.0.0.1:11434",
     "ai.temperature": "0.4",
     "ai.num_ctx": "4096",
-    "stt.model": "base.en",
-    "stt.compute_type": "int8",
-    "stt.device": "cpu",
+    # Accuracy first: small.en is roughly as accurate as base.en on clean audio
+    # but far better on accents, names and technical terms. Users with a slow
+    # CPU can pick base.en (or a GPU) in Settings; nothing is chosen silently.
+    "stt.model": "small.en",
+    "stt.compute_type": "auto",
+    "stt.device": "auto",
+    "stt.beam_size": "5",
+    "stt.language": "en",
     "audio.sample_rate": "16000",
-    "audio.chunk_seconds": "1.0",
+    # Windows are cut at silence; this is the preferred window length.
+    "audio.chunk_seconds": "8.0",
+    "audio.block_seconds": "0.25",
     "audio.use_system_audio": "true",
     "audio.input_device": "",
     "audio.loopback_device": "",
+    # How suggested answers are laid out (Live interview page selector).
+    "answer.format": "paragraph",
     "ui.theme": "dark",
 }
+
+# Speech models offered in Settings: value -> (label, note).
+SPEECH_MODELS: tuple[tuple[str, str], ...] = (
+    ("small.en", "small.en - best balance of accuracy and speed (default)"),
+    ("base.en", "base.en - fastest, use on older CPUs"),
+    ("tiny.en", "tiny.en - fastest but least accurate, last resort"),
+    ("medium.en", "medium.en - more accurate, needs a fast CPU or a GPU"),
+    ("large-v3", "large-v3 - most accurate, needs a GPU to keep up"),
+    ("distil-small.en", "distil-small.en - near small.en accuracy, faster"),
+)
 
 _DEFAULT_DIRS = (DATA_DIR, DOCUMENTS_DIR, RESUME_DIR, JOB_DIR, LOG_DIR)
 
