@@ -16,6 +16,7 @@ from database.db import get_setting
 from gui.audio_worker import AudioWorker
 from gui.widgets import show_error, show_info
 from gui.workers import run_task
+from modules.live_session import INTERVIEWER
 from modules.ollama_client import OllamaClient
 from modules.streaming import format_timestamp
 
@@ -46,17 +47,19 @@ class RuntimeMixin:
         client = self._client()
 
         def work():
-            return client.list_models(), client.model
+            models = client.list_models()
+            # Load the model now rather than when the first question arrives.
+            return models, client.model, client.preload()
 
         run_task(self, work, on_success=self._ai_online, on_error=self._ai_offline)
 
     def _ai_online(self, result) -> None:
-        models, model = result
+        models, model, preloaded = result[:3] if len(result) >= 3 else (*result, False)
         installed = any(
             name == model or name.startswith(model + ":") for name in models
         )
         if installed:
-            self.ai_chip.setText(f"AI: {model} ready")
+            self.ai_chip.setText(f"AI: {model} ready" + (" (loaded)" if preloaded else ""))
         else:
             self.ai_chip.setText("AI: model missing")
             self._notify(
@@ -145,6 +148,18 @@ class RuntimeMixin:
         show_error(self, message, "Audio test failed")
 
     # ---------------------------------------------------------------- audio
+    def _hotwords(self) -> list[str]:
+        """Decoding hints from the selected resume (tool names, acronyms).
+
+        A hint can only bias spelling; it can never add a word to the
+        transcript, so it is safe to feed the candidate's own vocabulary to the
+        recogniser.
+        """
+        from modules.transcriber import extract_hotwords
+
+        resume = self._selected_resume() or {}
+        return extract_hotwords(str(resume.get("text") or ""))
+
     def _start_listening(self) -> None:
         if self._audio_worker is not None and self._audio_worker.isRunning():
             return
@@ -154,11 +169,12 @@ class RuntimeMixin:
         self.partial_label.setText("")
         self._audio_worker = AudioWorker(
             use_system_audio=as_bool(get_setting("audio.use_system_audio")),
-            model_size=get_setting("stt.model") or "small.en",
+            model_size=get_setting("stt.model") or "small",
             compute_type=get_setting("stt.compute_type") or "auto",
             device=get_setting("stt.device") or "auto",
             beam_size=self._number_setting("stt.beam_size", 5, int),
-            language=get_setting("stt.language") or "en",
+            language=get_setting("stt.language") or "auto",
+            hotwords=self._hotwords(),
             mic_index=self._device_setting("audio.input_device"),
             loopback_index=self._device_setting("audio.loopback_device"),
             block_seconds=self._number_setting("audio.block_seconds", 0.25, float),
