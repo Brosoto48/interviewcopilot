@@ -18,21 +18,25 @@ on its own and the Live page can list the choices without importing the model.
 
 from __future__ import annotations
 
+# The formats offered on the Live interview page, keyed by the value stored in
+# the settings table. The order shown to the user is ANSWER_FORMAT_ORDER.
 ANSWER_FORMATS: dict[str, dict[str, str]] = {
     "adaptive": {
-        "label": "Smart adaptive (picks the best shape)",
+        "label": "Smart Adaptive (picks the best shape)",
         "instruction": (
-            "Pick the shape that fits this question and use it: a behavioural or "
-            "experience question -> STAR (Situation, Task, Action, Result); a simple "
-            "or factual question -> two or three conversational sentences; a technical "
-            "or tool question -> a short structured explanation (what it is, how you "
-            "used it, why it mattered). Plain text, no headings."
+            "Pick the shape that fits this question and use it: 'tell me about yourself' "
+            "-> a spoken introduction (education, relevant experience, skills, one "
+            "supported achievement, then fit) of roughly 30-60 seconds; a behavioural or "
+            "experience question -> STAR (Situation, Task, Action, Result); a simple or "
+            "factual question -> two or three conversational sentences; a technical or "
+            "tool question -> a short structured explanation (what it is, how you used it, "
+            "why it mattered). Plain text, no headings."
         ),
     },
     "paragraph": {
         "label": "Sentence / paragraph",
         "instruction": (
-            "Answer as flowing spoken sentences, roughly 90-140 words (20-45 seconds). "
+            "Answer as flowing spoken sentences, roughly 80-130 words (20-40 seconds). "
             "Plain prose: no bullet symbols, no headings, no emoji, nothing that cannot "
             "be read aloud naturally."
         ),
@@ -46,7 +50,7 @@ ANSWER_FORMATS: dict[str, dict[str, str]] = {
         ),
     },
     "conversational": {
-        "label": "Conversational",
+        "label": "Natural conversation",
         "instruction": (
             "Answer the way a confident person talks in an interview: contractions, short "
             "sentences, everyday words, no lists, no headings, no buzzwords. 60-120 words."
@@ -55,7 +59,7 @@ ANSWER_FORMATS: dict[str, dict[str, str]] = {
     "detailed": {
         "label": "Detailed answer",
         "instruction": (
-            "Answer thoroughly in 180-260 words: the direct answer, two or three concrete "
+            "Answer thoroughly in 160-230 words: the direct answer, two or three concrete "
             "examples from the excerpts, and the result of each. Use short paragraphs; "
             "no markdown headings, no emoji."
         ),
@@ -65,9 +69,9 @@ ANSWER_FORMATS: dict[str, dict[str, str]] = {
         "instruction": (
             "Answer in four labelled parts, each on its own line and starting with the "
             "label: 'Situation:', 'Task:', 'Action:', 'Result:'. Keep each part to 1-3 "
-            "sentences. If the excerpts contain no real example, say so inside the Action "
-            "part instead of inventing one, and suggest what the candidate should describe "
-            "from their own experience."
+            "sentences, and every detail must come from the excerpts. If the excerpts "
+            "have no specific example, still answer in this structure using the closest "
+            "documented experience, in general terms and without invented details."
         ),
     },
     "quick": {
@@ -126,14 +130,18 @@ ANSWER_LENGTHS: dict[str, dict[str, object]] = {
     },
     "medium": {
         "label": "Medium",
-        "num_predict": 220,
-        "instruction": "Keep the answer a medium length: about 90-140 words.",
+        "num_predict": 200,
+        "instruction": (
+            "Keep the answer a medium length: about 80-130 words. A simple question gets "
+            "2-4 sentences, a technical one 3-5, a behavioural one 4-6 when the excerpts "
+            "support it."
+        ),
     },
     "long": {
         "label": "Long",
-        "num_predict": 400,
+        "num_predict": 380,
         "instruction": (
-            "Be thorough: about 180-260 words, with concrete examples where the excerpts "
+            "Be thorough: about 160-230 words, with concrete examples where the excerpts "
             "support them. Do not pad with generic advice."
         ),
     },
