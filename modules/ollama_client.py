@@ -11,26 +11,29 @@ Four calls matter:
     POST /api/pull    download a model (streams progress)
     POST /api/chat    generate an answer (streams tokens)
 
-Speed levers used by the answer engine:
+Speed and cost levers used by the answer engine:
 
 * ``num_predict`` caps how many tokens may be generated, so asking for a short
   answer really is short (and finishes sooner) instead of being trimmed later.
 * ``keep_alive`` keeps the model in memory between questions, which removes the
-  multi-second reload on the first question after a pause.
+  multi-second reload that used to happen on the first question after a pause.
 
 Every failure becomes an ``OllamaError`` with a message a non-programmer can act
 on ("Ollama is not running", "Model is not installed", ...). ``retryable`` marks
-the ones worth trying again (timeouts, dropped connections, 5xx, rate limits) so
-the answer pipeline can retry instead of giving up.
+the ones that are worth trying again (timeouts, dropped connections, 5xx, rate
+limits) so the answer pipeline can retry instead of giving up.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import socket
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Sequence
+
+logger = logging.getLogger("interviewcopilot")
 
 DEFAULT_HOST = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen2.5:3b"
@@ -154,6 +157,30 @@ class OllamaClient:
         except OllamaError:
             return False
         return any(name == wanted or name.startswith(wanted + ":") for name in models)
+
+    def preload(self, keep_alive: str | None = DEFAULT_KEEP_ALIVE) -> bool:
+        """Load the model into memory before the first question.
+
+        Ollama loads a model on first use, which costs several seconds. Doing it
+        when the interview screen opens (not when the first question arrives) is
+        the single largest win for time-to-first-token. Never fatal: a missing
+        model or a closed Ollama just returns False.
+        """
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "prompt": "",
+            "stream": False,
+            "options": {"num_predict": 1},
+        }
+        if keep_alive:
+            payload["keep_alive"] = str(keep_alive)
+        try:
+            with self._open("/api/generate", payload, timeout=120.0) as response:
+                response.read()
+            return True
+        except Exception as exc:  # noqa: BLE001 - a warm-up must never fail the app
+            logger.info("Model preload skipped: %s", exc)
+            return False
 
     # -- model download ----------------------------------------------------
     def pull_model(
