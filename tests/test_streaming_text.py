@@ -176,10 +176,13 @@ def test_the_selected_format_reaches_the_prompt(style):
     assert "RESUME EXCERPTS" in joined  # grounding rules survive every format
 
 
-def test_paragraph_is_the_default_format():
+def test_smart_adaptive_is_the_default_format():
     engine = AnswerEngine(_Client(), RESUME, "")
-    assert engine.answer_format == "paragraph"
-    assert "no bullet symbols" in format_instruction(None).lower()
+    assert engine.answer_format == "adaptive"
+    assert "star" in format_instruction(None).lower()
+    assert AnswerEngine(_Client(), RESUME, "", answer_format="paragraph").answer_format == (
+        "paragraph"
+    )
 
 
 def test_star_and_bullets_are_different_instructions():
@@ -189,10 +192,10 @@ def test_star_and_bullets_are_different_instructions():
     assert star != bullets
 
 
-def test_an_unknown_format_falls_back_to_paragraph():
+def test_an_unknown_format_falls_back_to_the_default():
     engine = AnswerEngine(_Client(), RESUME, "", answer_format="haiku")
-    assert engine.answer_format == "paragraph"
-    assert engine.set_format("bullet") == "paragraph"
+    assert engine.answer_format == "adaptive"
+    assert engine.set_format("bullet") == "adaptive"
     assert engine.set_format("concise") == "concise"
 
 
