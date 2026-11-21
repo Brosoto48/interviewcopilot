@@ -9,6 +9,15 @@ before the AI model has finished downloading.
 
 Chunks keep their source ("resume" or "job") so the answer can cite where each
 fact came from.
+
+Two additions matter for interview accuracy:
+
+* ``_SYNONYMS`` expands the question with the words a resume is likely to use
+  ("discrepancy" -> "reconciliation"), so a naturally phrased question still
+  reaches the right passage.
+* ``Retriever.overview`` returns the first resume chunks. Broad questions such
+  as "Tell me about yourself" contain no keywords at all, and before this the
+  answer engine sent the model an empty context.
 """
 
 from __future__ import annotations
@@ -35,6 +44,39 @@ _STOPWORDS = {
     "when", "where", "did", "does", "doing", "yourself", "tell", "give",
 }
 
+# Term expansions so a question phrased differently still finds the fact. These
+# only add query words; the documents themselves are never changed.
+_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "discrepancy": ("reconciliation", "mismatch", "variance", "error"),
+    "discrepancies": ("reconciliation", "mismatch", "variance", "error"),
+    "reconciliation": ("discrepancy", "mismatch", "variance"),
+    "reconcile": ("reconciliation", "discrepancy", "mismatch"),
+    "cleanse": ("cleansing", "cleaning", "validation"),
+    "cleansing": ("cleaning", "validation", "standardization"),
+    "deduplicate": ("duplicate", "deduplication"),
+    "duplicate": ("deduplication", "validation"),
+    "excel": ("spreadsheet", "xlookup", "pivot", "pivottables", "power", "query"),
+    "spreadsheet": ("excel", "pivot"),
+    "pivot": ("pivottables", "excel"),
+    "sql": ("query", "database", "select", "joins"),
+    "database": ("sql", "query"),
+    "mdm": ("master", "data", "stewardship"),
+    "stewardship": ("master", "data", "governance"),
+    "dashboard": ("tableau", "power", "bi", "report"),
+    "tableau": ("dashboard", "visualization", "report"),
+    "quality": ("validation", "accuracy", "audit", "check"),
+    "validation": ("quality", "check", "verify"),
+    "purchase": ("order", "po", "procurement"),
+    "supplier": ("vendor", "buyer", "procurement"),
+    "vendor": ("supplier", "buyer"),
+    "intern": ("internship", "training"),
+    "internship": ("intern", "training"),
+    "analytics": ("analysis", "reporting", "insight"),
+    "reporting": ("report", "dashboard", "analysis"),
+    "mistake": ("error", "issue", "incorrect"),
+    "conflict": ("disagreement", "difficult", "stakeholder"),
+}
+
 
 @dataclass(frozen=True)
 class Chunk:
@@ -54,6 +96,14 @@ def tokenize(text: str) -> list[str]:
             continue
         tokens.append(token)
     return tokens
+
+
+def expand_query(tokens: set[str]) -> set[str]:
+    """Add the synonyms of every query word (never touches the documents)."""
+    expanded = set(tokens)
+    for token in list(tokens):
+        expanded.update(_SYNONYMS.get(token, ()))
+    return expanded
 
 
 def chunk_text(text: str, source: str, max_chars: int = 420, min_chars: int = 20) -> list[Chunk]:
@@ -112,6 +162,17 @@ class Retriever:
     def is_empty(self) -> bool:
         return not self.chunks
 
+    def overview(self, k: int = 3) -> list[Chunk]:
+        """The opening resume chunks, used when a question matches nothing.
+
+        Resumes put the summary and the most recent role first, which is the
+        right context for "tell me about yourself" and for behavioural
+        questions that share no keywords with the CV.
+        """
+        resume_chunks = [chunk for chunk in self.chunks if chunk.source == "resume"]
+        pool = resume_chunks or self.chunks
+        return pool[: max(int(k), 0)]
+
     def _idf(self, token: str) -> float:
         return math.log((1 + self._total) / (1 + self._doc_freq.get(token, 0))) + 1.0
 
@@ -126,7 +187,7 @@ class Retriever:
         return score / math.sqrt(max(total, 1))
 
     def search(self, query: str, k: int = 5) -> list[Chunk]:
-        query_tokens = set(tokenize(query))
+        query_tokens = expand_query(set(tokenize(query)))
         if not query_tokens or not self.chunks:
             return []
         scored = [
