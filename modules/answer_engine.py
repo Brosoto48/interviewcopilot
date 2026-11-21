@@ -1,17 +1,18 @@
 """
-Answer generation: retrieve relevant resume/job passages, then ask the local
-model for a short spoken answer that is grounded in them.
+Answer generation: retrieve relevant resume/job passages, add a compact profile
+brief built from the resume, then ask the local model for a short spoken answer.
 
-The system prompt is the heart of the honesty rules. It tells the model to use
-only the supplied excerpts, to say so when the resume has no evidence, and to
-mark hypothetical guidance clearly. Code cannot fully control an LLM, so the
-answer screen also shows the excerpts that were used - you can always see
-whether a claim came from your resume or was suggested framing.
+The system prompt is the heart of the honesty rules: only the uploaded resume is
+a source of truth, nothing may be invented (employers, tools, metrics,
+achievements), and the answer may never be interview coaching. Code cannot fully
+control an LLM, so ``modules.grounding`` is the safety net: it removes any
+commentary sentence that still slips through, even while the answer streams, and
+the answer screen shows which excerpts were used.
 
 Two independent controls shape the reply, both sent as their own system message:
 the answer format (see ``modules.answer_formats``) and the answer length. They
 combine freely and the honesty rules apply to every combination. The length also
-caps ``num_predict``, so a long answer cannot be produced when the candidate
+caps ``num_predict``, so a short answer cannot be produced when the candidate
 asked for a short one - that is what makes a short answer fast.
 
 The engine keeps a short conversation history so follow-up questions ("and how
@@ -22,6 +23,7 @@ up the context window.
 from __future__ import annotations
 
 import inspect
+import logging
 from typing import Callable
 
 from modules.answer_formats import (  # re-exported for existing callers
@@ -35,8 +37,16 @@ from modules.answer_formats import (  # re-exported for existing callers
     length_instruction,
     num_predict_for,
 )
+from modules.grounding import (
+    AnswerStreamFilter,
+    build_profile_brief,
+    honest_fallback,
+    sanitize_answer,
+)
 from modules.question_detector import classify_question
 from modules.retrieval import Chunk, Retriever
+
+logger = logging.getLogger("interviewcopilot")
 
 __all__ = [
     "ANSWER_FORMAT_ORDER",
@@ -51,19 +61,23 @@ __all__ = [
     "length_instruction",
 ]
 
-SYSTEM_PROMPT = """You are InterviewCopilot, helping a job candidate answer an interview question out loud.
+SYSTEM_PROMPT = """You write exactly what the candidate says out loud in a job interview.
 
-Non-negotiable rules:
-1. Use ONLY facts found in the RESUME EXCERPTS and JOB DESCRIPTION EXCERPTS below. Never invent employers, job titles, dates, tools, certifications, metrics or achievements.
-2. If the resume does not contain evidence for the question, say clearly: "Your resume doesn't show this - answer from your own experience." Then offer a short structure the candidate can fill in with their own facts.
-3. Never present a hypothetical example as something the candidate has done. If you suggest framing, label it as a suggestion.
-4. Answer in the first person, as the candidate would speak: natural, spoken English, plain words, contractions allowed, no corporate filler.
-5. For behavioural questions, prefer a STAR structure (Situation, Task, Action, Result) unless the OUTPUT FORMAT instruction below asks for something else.
-6. Follow the OUTPUT FORMAT and ANSWER LENGTH instructions exactly. They decide the shape and the length; bullets, labels or headings are allowed only when the format asks for them.
-7. A short answer must still be useful. Never reply with only "yes", "no", "I have" or a sentence fragment - give the one detail that actually answers the question.
-8. For salary questions: do not invent a number. Advise asking about the range and give a short, neutral sentence the candidate can say.
-9. Stay on the interview topic. If the question is unclear, ask a brief clarifying question instead of guessing.
-10. Everything you write may be read aloud word for word, so it must sound like speech, not like documentation."""
+FACTS
+1. The uploaded resume is the only source of truth: use only employers, titles, dates, tools, skills, education, numbers and achievements found in CANDIDATE PROFILE or RESUME EXCERPTS. Never invent, upgrade or round up.
+2. The job description only says what to emphasise; never claim a skill or responsibility because the job asks for it.
+3. Never invent a metric, percentage, count or duration. A number may appear only if it is written in the excerpts; otherwise describe the result in words. Basic knowledge stays basic.
+
+WHAT TO WRITE
+4. Only first person spoken English with contractions and plain words. No headings, markdown, notes or commentary about the resume.
+5. Forbidden: "your resume doesn't show this", "answer from your own experience", "think about a time when", "consider a project where", "you should mention", "be sure to" - no interview coaching at all.
+6. No exact example in the excerpts? Answer with the closest documented experience, in general terms and fully true to them. Add at most one short bracketed cue such as "(name the client)" if one personal detail is essential.
+7. Behavioural question: STAR order (situation, task, action, result) as flowing sentences, every detail from the excerpts.
+8. "Tell me about yourself": spoken introduction - education, relevant experience and what the candidate actually did, main technical skills, one supported achievement, why it fits this job. 30-60 seconds, never a resume recital.
+9. Answer in English; if the question is in Filipino or Taglish, answer in natural Taglish.
+10. Follow the OUTPUT FORMAT and ANSWER LENGTH instructions exactly; never pad with generic advice.
+11. Salary: never invent a number - say you would like to know the range.
+12. Unclear question: ask one short clarifying question. Every sentence must be sayable."""
 
 
 class AnswerEngine:
@@ -93,6 +107,7 @@ class AnswerEngine:
         self.context_chunks = int(context_chunks)
         self.keep_alive = keep_alive
         self.retriever = Retriever([])
+        self.profile_brief = ""
         self.history: list[tuple[str, str]] = []
         self._chat_options = self._supported_chat_options()
         self.set_context(resume_text, job_text)
@@ -114,8 +129,15 @@ class AnswerEngine:
         }
 
     def set_context(self, resume_text: str = "", job_text: str = "") -> int:
-        """(Re)build the search index. Returns the number of chunks indexed."""
+        """(Re)build the search index and the profile brief.
+
+        The brief is computed once per document set (not per question), which
+        is what keeps a broad question such as "Tell me about yourself" fast
+        *and* grounded: retrieval has nothing to match there, so the brief is
+        what gives the model the candidate's real background.
+        """
         self.retriever = Retriever.from_texts(resume_text or "", job_text or "")
+        self.profile_brief = build_profile_brief(resume_text or "")
         return len(self.retriever.chunks)
 
     def reset_history(self) -> None:
@@ -138,13 +160,53 @@ class AnswerEngine:
         return num_predict_for(self.answer_length)
 
     # -- prompt ------------------------------------------------------------
+    def _select_chunks(self, question: str) -> list[Chunk]:
+        """Passages for a question, with a profile fallback.
+
+        Keyword search returns nothing for broad questions ("Tell me about
+        yourself" is made of stopwords) and very little for behavioural ones.
+        In those cases the first resume chunks - summary, education, most
+        recent role - are the right context, so they are added rather than
+        letting the model answer from an empty prompt.
+        """
+        chunks = self.retriever.search(question, k=self.context_chunks)
+        resume_hits = [chunk for chunk in chunks if chunk.source == "resume"]
+        if resume_hits and classify_question(question) not in ("Introduction", "Behavioral"):
+            return chunks
+
+        extra = self.retriever.overview(3)
+        seen: set[str] = set()
+        merged: list[Chunk] = []
+        for chunk in list(extra) + list(chunks):
+            if chunk.text in seen:
+                continue
+            seen.add(chunk.text)
+            merged.append(chunk)
+        return merged[: self.context_chunks + 2]
+
     def sources(self, question: str) -> list[Chunk]:
-        return self.retriever.search(question, k=self.context_chunks)
+        return self._select_chunks(question)
+
+    # Context budget: a small local model spends real seconds evaluating every
+    # prompt token, so the context is capped to the passages that can change the
+    # answer. Three resume passages and two job passages were enough in testing
+    # and keep the prompt well inside num_ctx=4096.
+    MAX_RESUME_PASSAGES = 3
+    MAX_JOB_PASSAGES = 2
+    MAX_PASSAGE_CHARS = 360
 
     def build_messages(self, question: str) -> list[dict[str, str]]:
-        excerpts = self.sources(question)
-        resume_lines = [chunk.text for chunk in excerpts if chunk.source == "resume"]
-        job_lines = [chunk.text for chunk in excerpts if chunk.source == "job"]
+        excerpts = self._select_chunks(question)
+        resume_lines = [
+            chunk.text[: self.MAX_PASSAGE_CHARS]
+            for chunk in excerpts
+            if chunk.source == "resume"
+        ][: self.MAX_RESUME_PASSAGES]
+        job_lines = [
+            chunk.text[: self.MAX_PASSAGE_CHARS]
+            for chunk in excerpts
+            if chunk.source == "job"
+        ][: self.MAX_JOB_PASSAGES]
 
         context_parts = []
         if resume_lines:
@@ -158,6 +220,12 @@ class AnswerEngine:
         else:
             context_parts.append(
                 "JOB DESCRIPTION EXCERPTS:\n(none matched this question)"
+            )
+
+        if self.profile_brief:
+            context_parts.insert(
+                0,
+                "CANDIDATE PROFILE (from the uploaded resume):\n" + self.profile_brief,
             )
 
         messages: list[dict[str, str]] = [
@@ -175,8 +243,9 @@ class AnswerEngine:
                 "content": (
                     f"Interview question (category: {classify_question(question)}): "
                     f"{question}\n\n"
-                    "Answer using only the excerpts above. If they do not contain the "
-                    "evidence, say so explicitly."
+                    "Answer using only the profile and excerpts above. If they do not "
+                    "contain the exact example, answer with the closest documented "
+                    "experience without inventing details."
                 ),
             }
         )
@@ -194,6 +263,9 @@ class AnswerEngine:
             raise ValueError("A question is required.")
 
         messages = self.build_messages(cleaned)
+        # Tokens are gated so a coaching sentence the model starts to write is
+        # never shown, not even for a fraction of a second.
+        gate = AnswerStreamFilter(emit=on_token) if on_token is not None else None
         options: dict[str, object] = {}
         if self._chat_options.get("num_predict"):
             options["num_predict"] = self.num_predict
@@ -204,11 +276,21 @@ class AnswerEngine:
             messages,
             temperature=self.temperature,
             num_ctx=self.num_ctx,
-            on_token=on_token,
+            on_token=(gate.feed if gate is not None else None),
             stop_event=stop_event,
             **options,
         )
+        if gate is not None:
+            gate.flush()
+
+        # Second line of defence for a model that ignored the rules: remove any
+        # commentary sentence that still slipped through.
         answer = (answer or "").strip()
+        answer, dropped = sanitize_answer(answer)
+        if dropped:
+            logger.info("Removed %d coaching sentence(s) from the answer.", len(dropped))
+        if not answer:
+            answer = honest_fallback(self.profile_brief)
         if answer:
             self.history.append((cleaned, answer))
             self.history = self.history[-max(self.history_limit, 1):]
