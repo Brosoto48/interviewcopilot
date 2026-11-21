@@ -39,10 +39,33 @@ SETTINGS_FIELDS = [
     ("ai.ollama_host", "Ollama address", "Default: http://127.0.0.1:11434", "text"),
     ("ai.temperature", "Answer temperature", "0.0 = very literal, 1.0 = more creative. Default 0.4", "text"),
     ("ai.num_ctx", "Context size", "Tokens of context per request. Default 4096", "text"),
-    ("stt.model", "Speech model", "faster-whisper model, e.g. base.en or small.en", "text"),
-    ("stt.device", "Speech device", "cpu (safe default) or cuda", "text"),
+    ("stt.model", "Speech model", "Multilingual models handle English, Filipino and Taglish", "choice"),
+    (
+        "stt.language",
+        "Spoken language",
+        "Auto detect handles English, Filipino and Taglish during the same interview",
+        "choice",
+    ),
+    ("stt.device", "Speech device", "auto uses CUDA when it actually works", "choice"),
+    (
+        "stt.beam_size",
+        "Recognition search width",
+        "1 = fastest, 5 = most accurate (default). Lower it only if the chip says FALLING BEHIND",
+        "text",
+    ),
     ("audio.use_system_audio", "Capture system audio", "Record the interviewer's voice from the PC output", "bool"),
 ]
+
+# Dropdown options: value -> label.
+CHOICES: dict[str, list[tuple[str, str]]] = {
+    "stt.model": list(config.SPEECH_MODELS),
+    "stt.language": list(config.LANGUAGE_CHOICES),
+    "stt.device": [
+        ("auto", "auto - use the GPU when available (recommended)"),
+        ("cuda", "cuda - force the GPU"),
+        ("cpu", "cpu - always use the processor"),
+    ],
+}
 
 # Device numbers are stored as text: "" means the Windows default.
 DEVICE_FIELDS = (
@@ -79,6 +102,11 @@ class SettingsPage(QWidget):
             editor: QWidget
             if kind == "bool":
                 editor = QCheckBox(hint)
+            elif kind == "choice":
+                editor = QComboBox()
+                editor.setMinimumWidth(320)
+                for value, option_label in CHOICES.get(key, []):
+                    editor.addItem(option_label, value)
             else:
                 editor = QLineEdit()
                 editor.setPlaceholderText(hint)
@@ -101,6 +129,20 @@ class SettingsPage(QWidget):
                 "microphone, the 'Stereo' entry is the output. If the interviewer side "
                 "stays silent, pick the Stereo entry (or the Windows default) and test "
                 "again on the Live interview page."
+            )
+        )
+        form_card.add(
+            muted(
+                "Models ending in '.en' only understand English. 'small' and 'medium' "
+                "understand English, Filipino and Taglish, so they are the right choice "
+                "for Philippine interviews. Leave the spoken language on Auto detect."
+            )
+        )
+        form_card.add(
+            muted(
+                "The way suggested answers are written (Smart Adaptive, bullet points, "
+                "natural conversation, short, detailed or STAR) is chosen on the Live "
+                "interview page, above the transcript."
             )
         )
         form_card.add(divider())
@@ -178,11 +220,7 @@ class SettingsPage(QWidget):
         combo.blockSignals(False)
 
     def _populate_devices(self) -> None:
-        self._fill_combo(
-            self._device_combos["audio.input_device"],
-            "Windows default microphone",
-            self._input_devices(),
-        )
+        self._fill_combo(self._device_combos["audio.input_device"], "Windows default microphone", self._input_devices())
         self._fill_combo(
             self._device_combos["audio.loopback_device"],
             "Windows default speakers",
@@ -202,6 +240,9 @@ class SettingsPage(QWidget):
             editor = self._editors[key]
             if isinstance(editor, QCheckBox):
                 editor.setChecked(str(value).lower() in ("1", "true", "yes", "on"))
+            elif isinstance(editor, QComboBox):
+                index = editor.findData(str(value or ""))
+                editor.setCurrentIndex(index if index >= 0 else 0)
             elif isinstance(editor, QLineEdit):
                 editor.setText("" if value is None else str(value))
 
@@ -217,6 +258,8 @@ class SettingsPage(QWidget):
                 editor = self._editors[key]
                 if isinstance(editor, QCheckBox):
                     value = "true" if editor.isChecked() else "false"
+                elif isinstance(editor, QComboBox):
+                    value = str(editor.currentData() or "")
                 else:
                     value = editor.text().strip()
                 set_setting(key, value, db_path=self.db_path)
@@ -291,6 +334,9 @@ class SettingsPage(QWidget):
             editor = self._editors[key]
             if isinstance(editor, QCheckBox):
                 editor.setChecked(str(default).lower() == "true")
+            elif isinstance(editor, QComboBox):
+                index = editor.findData(str(default))
+                editor.setCurrentIndex(index if index >= 0 else 0)
             elif isinstance(editor, QLineEdit):
                 editor.setText(default)
         for key, _label, _default in DEVICE_FIELDS:
