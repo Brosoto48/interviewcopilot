@@ -9,13 +9,10 @@ answer screen also shows the excerpts that were used - you can always see
 whether a claim came from your resume or was suggested framing.
 
 Two independent controls shape the reply, both sent as their own system message:
-
-* ``ANSWER_FORMATS`` - the shape (adaptive, bullets, STAR, technical, ...).
-* ``ANSWER_LENGTHS`` - how long it may be (short, medium, long).
-
-They combine freely, and the honesty rules apply to every combination. The
-length also caps ``num_predict``, so a long answer cannot be produced when the
-candidate asked for a short one - that is what makes generation fast.
+the answer format (see ``modules.answer_formats``) and the answer length. They
+combine freely and the honesty rules apply to every combination. The length also
+caps ``num_predict``, so a long answer cannot be produced when the candidate
+asked for a short one - that is what makes a short answer fast.
 
 The engine keeps a short conversation history so follow-up questions ("and how
 did that go?") have context, but it is capped so a long interview does not blow
@@ -27,8 +24,32 @@ from __future__ import annotations
 import inspect
 from typing import Callable
 
+from modules.answer_formats import (  # re-exported for existing callers
+    ANSWER_FORMAT_ORDER,
+    ANSWER_FORMATS,
+    ANSWER_LENGTH_ORDER,
+    ANSWER_LENGTHS,
+    DEFAULT_ANSWER_FORMAT,
+    DEFAULT_ANSWER_LENGTH,
+    format_instruction,
+    length_instruction,
+    num_predict_for,
+)
 from modules.question_detector import classify_question
 from modules.retrieval import Chunk, Retriever
+
+__all__ = [
+    "ANSWER_FORMAT_ORDER",
+    "ANSWER_FORMATS",
+    "ANSWER_LENGTH_ORDER",
+    "ANSWER_LENGTHS",
+    "DEFAULT_ANSWER_FORMAT",
+    "DEFAULT_ANSWER_LENGTH",
+    "AnswerEngine",
+    "SYSTEM_PROMPT",
+    "format_instruction",
+    "length_instruction",
+]
 
 SYSTEM_PROMPT = """You are InterviewCopilot, helping a job candidate answer an interview question out loud.
 
@@ -43,150 +64,6 @@ Non-negotiable rules:
 8. For salary questions: do not invent a number. Advise asking about the range and give a short, neutral sentence the candidate can say.
 9. Stay on the interview topic. If the question is unclear, ask a brief clarifying question instead of guessing.
 10. Everything you write may be read aloud word for word, so it must sound like speech, not like documentation."""
-
-
-# The formats offered on the Live interview page, in the order they are shown.
-# Each instruction is sent to the model as its own system message, so the
-# honesty rules above still apply; only the shape of the answer changes.
-ANSWER_FORMATS: dict[str, dict[str, str]] = {
-    "adaptive": {
-        "label": "Smart adaptive (picks the best shape)",
-        "instruction": (
-            "Pick the shape that fits this question and use it: a behavioural or "
-            "experience question -> STAR (Situation, Task, Action, Result); a simple "
-            "or factual question -> two or three conversational sentences; a technical "
-            "or tool question -> a short structured explanation (what it is, how you "
-            "used it, why it mattered). Plain text, no headings."
-        ),
-    },
-    "paragraph": {
-        "label": "Sentence / paragraph",
-        "instruction": (
-            "Answer as flowing spoken sentences, roughly 90-140 words (20-45 seconds). "
-            "Plain prose: no bullet symbols, no headings, no emoji, nothing that cannot "
-            "be read aloud naturally."
-        ),
-    },
-    "bullets": {
-        "label": "Bullet points",
-        "instruction": (
-            "Answer as 3-5 short bullet points, each one line, written so each point can "
-            "be said out loud. Put the most important point first. Start every line with "
-            "'- '. No headings, no emoji, and no more than 90 words in total."
-        ),
-    },
-    "conversational": {
-        "label": "Conversational",
-        "instruction": (
-            "Answer the way a confident person talks in an interview: contractions, short "
-            "sentences, everyday words, no lists, no headings, no buzzwords. 60-120 words."
-        ),
-    },
-    "detailed": {
-        "label": "Detailed answer",
-        "instruction": (
-            "Answer thoroughly in 180-260 words: the direct answer, two or three concrete "
-            "examples from the excerpts, and the result of each. Use short paragraphs; "
-            "no markdown headings, no emoji."
-        ),
-    },
-    "star": {
-        "label": "STAR method (behavioural)",
-        "instruction": (
-            "Answer in four labelled parts, each on its own line and starting with the "
-            "label: 'Situation:', 'Task:', 'Action:', 'Result:'. Keep each part to 1-3 "
-            "sentences. If the excerpts contain no real example, say so inside the Action "
-            "part instead of inventing one, and suggest what the candidate should describe "
-            "from their own experience."
-        ),
-    },
-    "quick": {
-        "label": "Quick answer",
-        "instruction": (
-            "Answer in one or two sentences, at most 35 words: the direct answer first, "
-            "then at most one supporting detail. No lists, no headings. Even short, it must "
-            "answer the question - never reply with only 'yes', 'no' or a fragment."
-        ),
-    },
-    "technical": {
-        "label": "Technical answer",
-        "instruction": (
-            "Answer as a structured technical explanation in three short paragraphs and no "
-            "headings: what the tool, process or concept is; how the candidate actually used "
-            "it according to the excerpts; why it mattered for the outcome. 80-150 words. "
-            "Name a technology only when the excerpts mention it."
-        ),
-    },
-    # Kept so answers saved by an older version keep working.
-    "concise": {
-        "label": "Short / concise summary (legacy)",
-        "instruction": (
-            "Answer in at most three sentences and 45 words: the single strongest point "
-            "first, then one supporting detail. No bullet points, no headings."
-        ),
-    },
-}
-
-# What the selector shows, in order. "concise" is intentionally hidden: it is
-# the old name of "quick" and only exists for stored values.
-ANSWER_FORMAT_ORDER: tuple[str, ...] = (
-    "adaptive",
-    "paragraph",
-    "bullets",
-    "conversational",
-    "detailed",
-    "star",
-    "quick",
-    "technical",
-)
-
-DEFAULT_ANSWER_FORMAT = "adaptive"
-
-
-# Answer length is chosen separately from the format, so "Bullet points +
-# Long" and "STAR + Short" are both possible. ``num_predict`` caps the tokens
-# the model may generate, which is what keeps a short answer fast.
-ANSWER_LENGTHS: dict[str, dict[str, object]] = {
-    "short": {
-        "label": "Short",
-        "num_predict": 120,
-        "instruction": (
-            "Keep the whole answer short: at most 50 words, one idea in one or two "
-            "sentences. If the format needs labelled parts (STAR), give each part a "
-            "single short sentence."
-        ),
-    },
-    "medium": {
-        "label": "Medium",
-        "num_predict": 220,
-        "instruction": "Keep the answer a medium length: about 90-140 words.",
-    },
-    "long": {
-        "label": "Long",
-        "num_predict": 400,
-        "instruction": (
-            "Be thorough: about 180-260 words, with concrete examples where the excerpts "
-            "support them. Do not pad with generic advice."
-        ),
-    },
-}
-
-ANSWER_LENGTH_ORDER: tuple[str, ...] = ("short", "medium", "long")
-DEFAULT_ANSWER_LENGTH = "medium"
-
-
-def format_instruction(style: str | None) -> str:
-    """The system instruction for a format key (falls back to the default)."""
-    key = (style or DEFAULT_ANSWER_FORMAT).strip().lower()
-    resolved = key if key in ANSWER_FORMATS else DEFAULT_ANSWER_FORMAT
-    return f"OUTPUT FORMAT ({resolved}): {ANSWER_FORMATS[resolved]['instruction']}"
-
-
-def length_instruction(length: str | None) -> str:
-    """The system instruction for a length key (falls back to the default)."""
-    key = (length or DEFAULT_ANSWER_LENGTH).strip().lower()
-    resolved = key if key in ANSWER_LENGTHS else DEFAULT_ANSWER_LENGTH
-    return f"ANSWER LENGTH ({resolved}): {ANSWER_LENGTHS[resolved]['instruction']}"
 
 
 class AnswerEngine:
@@ -224,7 +101,7 @@ class AnswerEngine:
         """Which optional keyword arguments this client understands.
 
         Tests and other callers may pass a tiny client with only the original
-        four parameters; asking for an argument it does not accept would be a
+        parameters; asking for an argument it does not accept would be a
         TypeError, so the capabilities are read once from the signature.
         """
         try:
@@ -258,8 +135,7 @@ class AnswerEngine:
 
     @property
     def num_predict(self) -> int:
-        spec = ANSWER_LENGTHS.get(self.answer_length) or ANSWER_LENGTHS[DEFAULT_ANSWER_LENGTH]
-        return int(spec["num_predict"])  # type: ignore[arg-type]
+        return num_predict_for(self.answer_length)
 
     # -- prompt ------------------------------------------------------------
     def sources(self, question: str) -> list[Chunk]:
@@ -272,9 +148,7 @@ class AnswerEngine:
 
         context_parts = []
         if resume_lines:
-            context_parts.append(
-                "RESUME EXCERPTS:\n" + "\n---\n".join(resume_lines)
-            )
+            context_parts.append("RESUME EXCERPTS:\n" + "\n---\n".join(resume_lines))
         else:
             context_parts.append("RESUME EXCERPTS:\n(none matched this question)")
         if job_lines:
@@ -282,7 +156,9 @@ class AnswerEngine:
                 "JOB DESCRIPTION EXCERPTS:\n" + "\n---\n".join(job_lines)
             )
         else:
-            context_parts.append("JOB DESCRIPTION EXCERPTS:\n(none matched this question)")
+            context_parts.append(
+                "JOB DESCRIPTION EXCERPTS:\n(none matched this question)"
+            )
 
         messages: list[dict[str, str]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
