@@ -1,6 +1,4 @@
-Tests for audio/transcription plumbing and the live session pipeline.
-
-"""
+"""Tests for audio/transcription plumbing and the live session pipeline."""
 
 from __future__ import annotations
 
