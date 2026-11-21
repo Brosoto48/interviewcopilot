@@ -64,14 +64,15 @@ class AudioWorker(QThread):
     def __init__(
         self,
         use_system_audio: bool = True,
-        model_size: str = "small.en",
+        model_size: str = "small",
         compute_type: str | None = None,
         device: str = "auto",
         mic_index: int | None = None,
         loopback_index: int | None = None,
         block_seconds: float = 0.25,
         beam_size: int = 5,
-        language: str = "en",
+        language: str = "auto",
+        hotwords: list[str] | None = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -84,6 +85,7 @@ class AudioWorker(QThread):
         self.block_seconds = max(float(block_seconds), 0.05)
         self.beam_size = int(beam_size)
         self.language = language
+        self.hotwords = list(hotwords or [])
 
         self._stop = threading.Event()
         self._windows: queue.Queue = queue.Queue()
@@ -222,8 +224,12 @@ class AudioWorker(QThread):
                 compute_type=self.compute_type,
                 beam_size=self.beam_size,
                 language=self.language,
+                hotwords=self.hotwords or None,
             )
             self.transcriber.load()
+            if self.transcriber.model_note:
+                # Never let the language/model mismatch stay invisible.
+                self.status.emit(self.transcriber.model_note)
             self.transcriber.warmup()
             self.status.emit(f"Listening - speech model ready ({self.transcriber.description}).")
 
