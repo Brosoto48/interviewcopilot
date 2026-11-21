@@ -1,14 +1,17 @@
 """
 The suggested-answer card: format and length selectors, streaming answer, retry.
 
-Separated from `live.py` so the interview screen stays readable:
+This is separated from `live.py` so the interview screen stays readable and so
+the answer behaviour can be reasoned about on its own:
 
 * the selectors are part of the live interface, so they can be changed during
   an interview - they are read again for every question, never baked in;
 * generation runs through `AnswerPipeline`, which cancels the previous request
   when a new question arrives and refuses to show an outdated answer;
 * every token carries its request id, so a late token from a cancelled request
-  is dropped instead of overwriting the answer on screen.
+  is dropped instead of overwriting the answer on screen;
+* the performance panel shows where the time goes (and stays hidden during a
+  normal interview).
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.pages.live_prefs import AnswerPreferenceMixin
-from gui.widgets import Card
+from gui.widgets import Card, muted
 from modules.answer_pipeline import AnswerPipeline
 from modules.performance import PerformanceMonitor
 
@@ -41,7 +44,7 @@ class _Signals(QObject):
 
 
 class AnswerPanel(AnswerPreferenceMixin, QWidget):
-    """Question, streaming answer, selectors and a retry button."""
+    """Question, streaming answer, format/length selectors and a retry button."""
 
     def __init__(self, engine_provider, monitor: PerformanceMonitor | None = None, notify=None):
         super().__init__()
@@ -104,13 +107,11 @@ class AnswerPanel(AnswerPreferenceMixin, QWidget):
         actions.addStretch(1)
         card.add_layout(actions)
 
-        card.add_muted = None  # kept out of the way; sources label below
-        cards_sources = QLabel("Sources used")
-        cards_sources.setObjectName("Muted")
-        card.add(cards_sources)
+        card.add(muted("Sources used"))
         self.sources_list = QListWidget()
         self.sources_list.setMaximumHeight(110)
         card.add(self.sources_list)
+
 
     # ------------------------------------------------------------------- ask
     def ask(self, question: str) -> None:
@@ -192,14 +193,18 @@ class AnswerPanel(AnswerPreferenceMixin, QWidget):
         if not self._is_current(request_id):
             return
         elapsed = max(time.monotonic() - self._started_at, 0.0)
-        if not self.answer_box.toPlainText().strip():
-            if answer.strip():
-                self.answer_box.setPlainText(answer)
-            else:
-                self.answer_box.setPlainText(
-                    "The model returned an empty answer. Press Retry, or check the "
-                    "model in Settings."
-                )
+        final_text = (answer or "").strip()
+        current_text = self.answer_box.toPlainText().strip()
+        if final_text and final_text != current_text:
+            # The engine removes any coaching/commentary sentence at the end, so
+            # the final text is authoritative even when it differs from the
+            # streamed tokens (that is the one place where they can differ).
+            self.answer_box.setPlainText(final_text)
+        elif not current_text:
+            self.answer_box.setPlainText(
+                "The model returned an empty answer. Press Retry, or check the "
+                "model in Settings."
+            )
         self.status_chip.setText(f"READY {elapsed:.1f}s")
         self.cancel_button.setEnabled(False)
         self.retry_button.setEnabled(True)
