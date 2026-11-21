@@ -10,7 +10,7 @@
 ; upgrade or uninstall - reinstalling never loses your data.
 
 #define MyAppName "InterviewCopilot"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "InterviewCopilot"
 #define MyAppExeName "InterviewCopilot.exe"
 #define MySourceDir "..\dist\InterviewCopilot"

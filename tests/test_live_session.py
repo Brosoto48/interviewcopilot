@@ -1,4 +1,6 @@
-"""Tests for audio/transcription plumbing and the live session pipeline."""
+Tests for audio/transcription plumbing and the live session pipeline.
+
+"""
 
 from __future__ import annotations
 
@@ -63,7 +65,9 @@ def test_transcriber_joins_segments_with_a_fake_model():
 
     assert transcriber.is_loaded is True
     assert transcriber.transcribe_array(object()) == "tell me about your sql work"
-    assert model.calls[0]["language"] == "en"
+    # Default is auto-detect so Filipino/Taglish is not forced into English.
+    assert model.calls[0]["language"] is None
+    assert model.calls[0]["task"] == "transcribe"
 
 
 def test_transcriber_uses_accuracy_options_and_no_double_vad():
@@ -76,7 +80,8 @@ def test_transcriber_uses_accuracy_options_and_no_double_vad():
     # The segmenter already removed silence; a second VAD would eat the start.
     assert call["vad_filter"] is False
     assert call["condition_on_previous_text"] is False
-    assert call["initial_prompt"] == "previous sentence"
+    # The bilingual hint leads; the caller's tail keeps names spelled the same.
+    assert call["initial_prompt"].endswith("previous sentence")
     assert call["temperature"] == [0.0, 0.2, 0.4]
 
 
