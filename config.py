@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "InterviewCopilot"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 PORTABLE_MARKER = "portable.txt"
 
 
@@ -67,14 +67,16 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ai.ollama_host": "http://127.0.0.1:11434",
     "ai.temperature": "0.4",
     "ai.num_ctx": "4096",
-    # Accuracy first: small.en is roughly as accurate as base.en on clean audio
-    # but far better on accents, names and technical terms. Users with a slow
-    # CPU can pick base.en (or a GPU) in Settings; nothing is chosen silently.
-    "stt.model": "small.en",
+    # Multilingual model by default: 'small' understands Filipino/Tagalog and
+    # code-switching (Taglish) and is the same speed as small.en. An English-only
+    # model (small.en, base.en, ...) cannot transcribe Tagalog at all - it guesses
+    # English words - so it is only offered as a deliberate English-only choice.
+    "stt.model": "small",
     "stt.compute_type": "auto",
     "stt.device": "auto",
     "stt.beam_size": "5",
-    "stt.language": "en",
+    # auto = detect the language of every window (English, Filipino, Taglish).
+    "stt.language": "auto",
     "audio.sample_rate": "16000",
     # Windows are cut at silence; this is the preferred window length.
     "audio.chunk_seconds": "8.0",
@@ -83,18 +85,32 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "audio.input_device": "",
     "audio.loopback_device": "",
     # How suggested answers are laid out (Live interview page selector).
-    "answer.format": "paragraph",
+    # Bullet points + medium keeps answers short enough to be usable on the spot.
+    "answer.format": "bullets",
+    "answer.length": "medium",
     "ui.theme": "dark",
 }
 
 # Speech models offered in Settings: value -> (label, note).
+# Multilingual models come first because the app must handle English, Filipino
+# and Taglish; the '.en' models are English-only and cannot do the other two.
 SPEECH_MODELS: tuple[tuple[str, str], ...] = (
-    ("small.en", "small.en - best balance of accuracy and speed (default)"),
-    ("base.en", "base.en - fastest, use on older CPUs"),
-    ("tiny.en", "tiny.en - fastest but least accurate, last resort"),
-    ("medium.en", "medium.en - more accurate, needs a fast CPU or a GPU"),
-    ("large-v3", "large-v3 - most accurate, needs a GPU to keep up"),
-    ("distil-small.en", "distil-small.en - near small.en accuracy, faster"),
+    ("small", "small - multilingual: English + Filipino/Taglish, best balance (default)"),
+    ("base", "base - multilingual, fastest usable option on an older CPU"),
+    ("medium", "medium - multilingual, more accurate Filipino, needs a fast CPU or GPU"),
+    ("large-v3", "large-v3 - multilingual, most accurate, needs a GPU to keep up"),
+    ("small.en", "small.en - English only (slightly faster; cannot do Filipino)"),
+    ("base.en", "base.en - English only and fastest; cannot do Filipino"),
+    ("tiny.en", "tiny.en - English only, least accurate, last resort"),
+    ("distil-small.en", "distil-small.en - English only, near small.en accuracy"),
+)
+
+# Options for the 'Spoken language' setting. auto is the default and handles
+# Taglish (a sentence that mixes both languages) without user intervention.
+LANGUAGE_CHOICES: tuple[tuple[str, str], ...] = (
+    ("auto", "Auto detect - English, Filipino and Taglish (recommended)"),
+    ("en", "English only"),
+    ("tl", "Filipino / Tagalog (with English technical terms)"),
 )
 
 _DEFAULT_DIRS = (DATA_DIR, DOCUMENTS_DIR, RESUME_DIR, JOB_DIR, LOG_DIR)
