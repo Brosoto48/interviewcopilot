@@ -5,14 +5,23 @@ Ollama runs a local HTTP server on port 11434. We talk to it with
 ``urllib.request`` instead of a third-party library, which keeps the packaged
 app smaller and avoids another dependency.
 
-Three calls matter:
+Four calls matter:
 
     GET  /api/tags    what models are installed
     POST /api/pull    download a model (streams progress)
     POST /api/chat    generate an answer (streams tokens)
 
+Speed levers used by the answer engine:
+
+* ``num_predict`` caps how many tokens may be generated, so asking for a short
+  answer really is short (and finishes sooner) instead of being trimmed later.
+* ``keep_alive`` keeps the model in memory between questions, which removes the
+  multi-second reload on the first question after a pause.
+
 Every failure becomes an ``OllamaError`` with a message a non-programmer can act
-on ("Ollama is not running", "Model is not installed", ...).
+on ("Ollama is not running", "Model is not installed", ...). ``retryable`` marks
+the ones worth trying again (timeouts, dropped connections, 5xx, rate limits) so
+the answer pipeline can retry instead of giving up.
 """
 
 from __future__ import annotations
@@ -26,10 +35,17 @@ from typing import Any, Callable, Sequence
 DEFAULT_HOST = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen2.5:3b"
 DEFAULT_TIMEOUT = 180.0
+# Keep the model loaded for half an hour: an interview asks a question every
+# few minutes, and reloading a model costs seconds.
+DEFAULT_KEEP_ALIVE = "30m"
 
 
 class OllamaError(RuntimeError):
     """Something went wrong talking to Ollama (already human-readable)."""
+
+    def __init__(self, message: str, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = bool(retryable)
 
 
 def normalize_host(host: str | None) -> str:
@@ -81,14 +97,25 @@ class OllamaClient:
                     "Ollama answered but this endpoint does not exist. "
                     "Update Ollama to version 0.1.24 or newer."
                 ) from exc
+            if exc.code == 429:
+                raise OllamaError(
+                    "Ollama is busy (it answered 'too many requests').\n\n"
+                    "Close other programs using the model, or try again in a moment.",
+                    retryable=True,
+                ) from exc
             suffix = f": {detail}" if detail else ""
-            raise OllamaError(f"Ollama returned HTTP {exc.code}{suffix}") from exc
+            # 5xx means the server had a problem, not that the request was wrong.
+            raise OllamaError(
+                f"Ollama returned HTTP {exc.code}{suffix}",
+                retryable=exc.code >= 500,
+            ) from exc
         except (urllib.error.URLError, ConnectionError, socket.timeout, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise OllamaError(
                 f"Cannot reach Ollama at {self.host}.\n\n"
                 "Is Ollama running? Start it from the Start menu (or run 'ollama serve') "
-                f"and try again.\n\nDetails: {reason}"
+                f"and try again.\n\nDetails: {reason}",
+                retryable=True,
             ) from exc
 
     @staticmethod
@@ -154,21 +181,33 @@ class OllamaClient:
         on_token: Callable[[str], None] | None = None,
         stop_event=None,
         timeout: float | None = None,
+        num_predict: int | None = None,
+        keep_alive: str | None = DEFAULT_KEEP_ALIVE,
     ) -> str:
         """Send a chat request and stream the reply.
+
+        ``num_predict`` limits the generated tokens so a short answer is quick.
+        ``keep_alive`` keeps the model loaded between questions.
 
         Returns the full text. If ``stop_event`` is set mid-generation the
         partial text is returned (the UI keeps what was already shown).
         """
-        payload = {
+        options: dict[str, Any] = {
+            "temperature": float(temperature),
+            "num_ctx": int(num_ctx),
+        }
+        if num_predict is not None:
+            options["num_predict"] = int(num_predict)
+
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": list(messages),
             "stream": True,
-            "options": {
-                "temperature": float(temperature),
-                "num_ctx": int(num_ctx),
-            },
+            "options": options,
         }
+        if keep_alive:
+            payload["keep_alive"] = str(keep_alive)
+
         parts: list[str] = []
         with self._open("/api/chat", payload, timeout=timeout or self.timeout) as response:
             for raw in response:
