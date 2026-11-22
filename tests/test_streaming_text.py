@@ -5,12 +5,16 @@ export. Pure text logic - no audio, no model, no network.
 
 from __future__ import annotations
 
+import time
+
+import numpy as np
 import pytest
 
 from modules.answer_engine import ANSWER_FORMATS, AnswerEngine, format_instruction
 from modules.live_session import INTERVIEWER, LiveSession
 from modules.streaming import (
     PaceTracker,
+    SpeechSegmenter,
     backlog_seconds,
     clean_transcript_text,
     collapse_repeats,
@@ -19,7 +23,6 @@ from modules.streaming import (
     word_error_rate,
 )
 from modules.transcript_export import export, transcript_lines
-
 
 # ---------------------------------------------------------------------------
 # Text stitching
@@ -208,15 +211,17 @@ def test_transcript_can_be_exported_as_txt_and_docx(tmp_path):
     session.add_transcript("I built views for reporting.", "candidate", start=18.0)
 
     lines = transcript_lines(session)
-    assert lines[0] == "[00:12] Interviewer: Tell me about your SQL work."
-    assert "You: I built views" in lines[1]
+    assert lines == ["[00:12] Interviewer: Tell me about your SQL work."]
+    # The candidate's own answer is never exported, in any format.
+    assert not any("I built views" in line for line in lines)
 
     text = export(tmp_path / "transcript.txt", session, title="Mock").read_text("utf-8")
     assert "Mock" in text and "[00:12] Interviewer: Tell me about your SQL work." in text
+    assert "I built views for reporting." not in text
 
     from docx import Document
 
     document = Document(str(export(tmp_path / "t.docx", session, title="Mock")))
     body = "\n".join(paragraph.text for paragraph in document.paragraphs)
-    assert "I built views for reporting." in body
+    assert "I built views for reporting." not in body
     assert "Tell me about your SQL work." in body
