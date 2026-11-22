@@ -29,8 +29,9 @@ ANSWER_FORMATS: dict[str, dict[str, str]] = {
             "supported achievement, then fit) of roughly 30-60 seconds; a behavioural or "
             "experience question -> STAR (Situation, Task, Action, Result); a simple or "
             "factual question -> two or three conversational sentences; a technical or "
-            "tool question -> a short structured explanation (what it is, how you used it, "
-            "why it mattered). Plain text, no headings."
+            "concept question -> a short structured explanation (what it is and why it "
+            "matters, how it connects to your real tools and data work, and how you would "
+            "apply it here). Plain text, no headings."
         ),
     },
     "paragraph": {
@@ -60,8 +61,9 @@ ANSWER_FORMATS: dict[str, dict[str, str]] = {
         "label": "Detailed answer",
         "instruction": (
             "Answer thoroughly in 160-230 words: the direct answer, two or three concrete "
-            "examples from the excerpts, and the result of each. Use short paragraphs; "
-            "no markdown headings, no emoji."
+            "examples from the excerpts (or the closest documented experience plus the "
+            "relevant professional practice), and the result of each. Use short "
+            "paragraphs; no markdown headings, no emoji."
         ),
     },
     "star": {
@@ -69,9 +71,10 @@ ANSWER_FORMATS: dict[str, dict[str, str]] = {
         "instruction": (
             "Answer in four labelled parts, each on its own line and starting with the "
             "label: 'Situation:', 'Task:', 'Action:', 'Result:'. Keep each part to 1-3 "
-            "sentences, and every detail must come from the excerpts. If the excerpts "
-            "have no specific example, still answer in this structure using the closest "
-            "documented experience, in general terms and without invented details."
+            "sentences; every personal detail must come from the excerpts. If there is "
+            "no specific example, say briefly that you have not faced that exact "
+            "situation yet, then use the same four parts to describe how you would "
+            "handle it - as an approach, with no invented events or results."
         ),
     },
     "quick": {
@@ -86,9 +89,11 @@ ANSWER_FORMATS: dict[str, dict[str, str]] = {
         "label": "Technical answer",
         "instruction": (
             "Answer as a structured technical explanation in three short paragraphs and no "
-            "headings: what the tool, process or concept is; how the candidate actually used "
-            "it according to the excerpts; why it mattered for the outcome. 80-150 words. "
-            "Name a technology only when the excerpts mention it."
+            "headings: what the tool, process or concept is and why it matters, accurately "
+            "and in general terms; how the candidate actually used it, or which closely "
+            "related tools they used instead, according to the excerpts; and how that "
+            "connects to this role. 80-150 words. Name a technology as something the "
+            "candidate has used only when the excerpts mention it."
         ),
     },
     # Kept so a value stored by an older version keeps working.

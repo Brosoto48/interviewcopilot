@@ -2,6 +2,13 @@
 The Live page's transcript half: the transcript card, typing a question by hand,
 copying/exporting the transcript and rendering incoming speech.
 
+Only the interviewer's speech is written here. Your own words are recognised -
+the audio pipeline still runs - but they are never displayed, never copied and
+never exported, and they can never ask a question. When automatic speaker
+attribution is wrong (for example the interviewer is heard through the
+microphone because there is no loopback device), the "That was the interviewer"
+button re-labels your last sentence and analyses it.
+
 Split out of ``live.py`` so each file stays small enough to review on its own.
 The mixin relies on attributes the page creates (``self._session``,
 ``self.transcript_box``, ``self.answer_panel``, ``self.monitor``) and calls
@@ -35,7 +42,8 @@ class TranscriptMixin:
         self.transcript_box = QPlainTextEdit()
         self.transcript_box.setReadOnly(True)
         self.transcript_box.setPlaceholderText(
-            "Start listening to fill this in, or type a question below."
+            "The interviewer's words appear here. Start listening, or type a "
+            "question below."
         )
         card.add(self.transcript_box, 1)
 
@@ -60,6 +68,27 @@ class TranscriptMixin:
         transcript_actions.addWidget(self.export_docx_button)
         transcript_actions.addStretch(1)
         card.add_layout(transcript_actions)
+
+        # Automatic attribution is channel-based (system audio = interviewer,
+        # microphone = you) and is right almost always. This is the escape hatch
+        # for the rest: a phone call on speaker, a dead loopback device, or an
+        # interviewer heard through the microphone.
+        self.promote_button = QPushButton("That was the interviewer")
+        self.promote_button.setEnabled(False)
+        self.promote_button.setToolTip(
+            "Add your last sentence to the transcript as the interviewer's words "
+            "and generate an answer for it. Use it when the interviewer's voice "
+            "came through the microphone instead of the system audio."
+        )
+        self.promote_button.clicked.connect(self._promote_candidate)
+        card.add(self.promote_button, 0)
+        card.add(
+            muted(
+                "Only the interviewer's speech is written, copied and exported. "
+                "Your own answers are heard but never shown, and they cannot "
+                "trigger a suggested answer."
+            )
+        )
 
         manual_row = QHBoxLayout()
         self.manual_edit = QLineEdit()
@@ -86,12 +115,16 @@ class TranscriptMixin:
         self.manual_edit.clear()
         detected = self._session.add_transcript(text, INTERVIEWER)
         self._render_transcript()
+        self._refresh_promote_button()
         self._analyse((detected or {}).get("question", text))
 
     def _on_partial(self, speaker: str, text: str) -> None:
-        label = "Interviewer" if speaker == INTERVIEWER else "You"
+        if speaker != INTERVIEWER:
+            # Your own speech is never previewed either.
+            self.partial_label.setText("")
+            return
         cleaned = " ".join((text or "").split())
-        self.partial_label.setText(f"Decoding ({label}): {cleaned}" if cleaned else "")
+        self.partial_label.setText(f"Decoding: {cleaned}" if cleaned else "")
 
     def _on_transcript(self, speaker: str, text: str, start: float) -> None:
         import time as _time
@@ -102,6 +135,25 @@ class TranscriptMixin:
         # Redraw from the session: a fragment that was held back is replaced by
         # the complete sentence instead of being shown twice.
         self._render_transcript()
+        self._refresh_promote_button()
+        if detected is not None:
+            self._analyse(detected["question"])
+
+    def _refresh_promote_button(self) -> None:
+        button = getattr(self, "promote_button", None)
+        if button is not None:
+            button.setEnabled(bool(self._session.last_candidate_text()))
+
+    def _promote_candidate(self) -> None:
+        """Re-label your last sentence as the interviewer's and analyse it."""
+        result = self._session.promote_last_candidate()
+        self._refresh_promote_button()
+        if result is None:
+            self._notify("There is no recent speech of yours to add.")
+            return
+        _line, detected = result
+        self._render_transcript()
+        self._notify("Added your last sentence as the interviewer's words.")
         if detected is not None:
             self._analyse(detected["question"])
 
