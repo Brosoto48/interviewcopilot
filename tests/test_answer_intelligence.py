@@ -1,8 +1,8 @@
 """Answers combine real experience with professional knowledge - without inventing it."""
 
-from modules.answer_engine import SYSTEM_PROMPT, AnswerEngine
+from modules.answer_engine import SUPPLEMENTARY_BACKGROUND, SYSTEM_PROMPT, AnswerEngine
 from modules.answer_formats import ANSWER_FORMATS, num_predict_for
-from modules.grounding import SUPPLEMENTARY_BACKGROUND, sanitize_answer
+from modules.grounding import sanitize_answer
 
 RESUME = """JOHN CANDIDATE
 Data Analyst

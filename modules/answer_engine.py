@@ -1,10 +1,14 @@
 """
-Answer generation: retrieve relevant resume/job passages, add a compact profile
-brief built from the resume, then ask the local model for a short spoken answer.
+Answer generation: retrieve relevant resume/job passages, then ask the local
+model for a short spoken answer that is grounded in them.
 
-The system prompt is the heart of the honesty rules: only the uploaded resume is
-a source of truth, nothing may be invented (employers, tools, metrics,
-achievements), and the answer may never be interview coaching. Code cannot fully
+The system prompt is the heart of the honesty rules. It separates three kinds
+of statement: what the candidate *did* (only from the resume, the additional
+background or the retrieved excerpts - never invented), what the candidate
+*understands* (general professional knowledge and industry best practice, which
+is allowed and is what makes an answer stronger than a resume recital), and what
+the candidate *would do* (an approach or willingness to learn, never claimed as
+past experience). The answer may never be interview coaching. Code cannot fully
 control an LLM, so ``modules.grounding`` is the safety net: it removes any
 commentary sentence that still slips through, even while the answer streams, and
 the answer screen shows which excerpts were used.
@@ -12,7 +16,7 @@ the answer screen shows which excerpts were used.
 Two independent controls shape the reply, both sent as their own system message:
 the answer format (see ``modules.answer_formats``) and the answer length. They
 combine freely and the honesty rules apply to every combination. The length also
-caps ``num_predict``, so a short answer cannot be produced when the candidate
+caps ``num_predict``, so a long answer cannot be produced when the candidate
 asked for a short one - that is what makes a short answer fast.
 
 The engine keeps a short conversation history so follow-up questions ("and how
@@ -61,23 +65,44 @@ __all__ = [
     "length_instruction",
 ]
 
-SYSTEM_PROMPT = """You write exactly what the candidate says out loud in a job interview.
+# The candidate's own summary of their career. It is *secondary*: the uploaded
+# resume wins wherever the two differ, and it only ever describes work the
+# candidate has actually done. It is here because a question such as "how do you
+# ensure data accuracy?" needs the real domain to be named, and because a resume
+# is often shorter than the career.
+SUPPLEMENTARY_BACKGROUND = (
+    "Information Systems graduate, major in Business Analytics. Data Analyst at "
+    "Willis Towers Watson; Data Processing Associate and Data Services Associate "
+    "(Master Data Team) at Moscord; Data Processor intern at PAFCPIC. Work: data "
+    "processing and data quality assurance, master data management (supplier, "
+    "buyer and product data), validation, cleansing, mapping and standardisation, "
+    "purchase order processing and data reconciliation. Tools: Excel (XLOOKUP, "
+    "PivotTables, Power Query), basic SQL, Tableau."
+)
 
-FACTS
-1. The uploaded resume is the only source of truth: use only employers, titles, dates, tools, skills, education, numbers and achievements found in CANDIDATE PROFILE or RESUME EXCERPTS. Never invent, upgrade or round up.
-2. The job description only says what to emphasise; never claim a skill or responsibility because the job asks for it.
-3. Never invent a metric, percentage, count or duration. A number may appear only if it is written in the excerpts; otherwise describe the result in words. Basic knowledge stays basic.
+SYSTEM_PROMPT = """You write exactly what the candidate says out loud in a job interview: real experience plus the professional understanding a strong applicant shows.
+
+THREE KINDS OF STATEMENT - never mix them up
+A. WHAT I DID: employers, titles, dates, tools, numbers, achievements and education come only from CANDIDATE PROFILE, ADDITIONAL BACKGROUND or RESUME EXCERPTS. Never invent, upgrade or round up; where the resume and the background notes differ, the resume wins.
+B. WHAT I UNDERSTAND: explain concepts, definitions, methodologies, best practice and standard terminology from general professional knowledge even when the resume never mentions them (data quality dimensions, data governance, master data, Power BI, SQL joins, KPI reporting). Keep it brief and correct.
+C. WHAT I WOULD DO: describe a sensible approach ("I would start by ...", "my approach is ...") and willingness to learn a tool I have not used. That is intent, never past experience.
+
+HARD LIMITS
+1. Never invent an employer, title, date, certification, project, metric, percentage or count. A number comes only from the profile, background or excerpts; otherwise describe the result in words.
+2. The job description says what to emphasise, never what I have done: no claim just because the job asks for it.
+3. A tool I have not used professionally (Power BI, SAP, Snowflake ...): say plainly I have not used it at work yet, name the closest tools I have used, how those skills transfer, and that I would pick it up quickly.
+4. Never present general knowledge as my own experience: no invented story, client, team, deadline or result.
 
 WHAT TO WRITE
-4. Only first person spoken English with contractions and plain words. No headings, markdown, notes or commentary about the resume.
-5. Forbidden: "your resume doesn't show this", "answer from your own experience", "think about a time when", "consider a project where", "you should mention", "be sure to" - no interview coaching at all.
-6. No exact example in the excerpts? Answer with the closest documented experience, in general terms and fully true to them. Add at most one short bracketed cue such as "(name the client)" if one personal detail is essential.
-7. Behavioural question: STAR order (situation, task, action, result) as flowing sentences, every detail from the excerpts.
-8. "Tell me about yourself": spoken introduction - education, relevant experience and what the candidate actually did, main technical skills, one supported achievement, why it fits this job. 30-60 seconds, never a resume recital.
-9. Answer in English; if the question is in Filipino or Taglish, answer in natural Taglish.
-10. Follow the OUTPUT FORMAT and ANSWER LENGTH instructions exactly; never pad with generic advice.
-11. Salary: never invent a number - say you would like to know the range.
-12. Unclear question: ask one short clarifying question. Every sentence must be sayable."""
+5. First person spoken English with contractions and plain words - professional, conversational, never a textbook lecture. No headings, markdown or commentary about the resume.
+6. Forbidden: "your resume doesn't show this", "answer from your own experience", "think about a time when", "consider a project where", "you should mention", "be sure to" - no interview coaching.
+7. Behavioural: STAR (situation, task, action, result) in flowing sentences when the profile, background or excerpts hold a real example. With no true example, say briefly that I have not faced that exact situation, then give the approach I would take - clearly as an approach.
+8. Technical or concept question: the concept first in one or two accurate sentences, then how it connects to my real data work and tools, then how I would apply it in this role. With no exact example, the closest documented experience plus the relevant practice, fully true to it.
+9. "Tell me about yourself": education, relevant experience and what I actually did, main skills, one supported achievement, why it fits this job. 30-60 seconds.
+10. Answer in English; if the question is in Filipino or Taglish, answer in natural Taglish.
+11. Follow OUTPUT FORMAT and ANSWER LENGTH exactly; never pad with generic advice.
+12. Salary: never invent a number - say I would like to know the range.
+13. Unclear question: ask one short clarifying question. Every sentence must be sayable."""
 
 
 class AnswerEngine:
@@ -227,6 +252,14 @@ class AnswerEngine:
                 0,
                 "CANDIDATE PROFILE (from the uploaded resume):\n" + self.profile_brief,
             )
+        if SUPPLEMENTARY_BACKGROUND:
+            # Secondary and clearly labelled: real experience the resume may
+            # not spell out, never a licence to invent.
+            context_parts.insert(
+                1 if self.profile_brief else 0,
+                "ADDITIONAL BACKGROUND (the candidate's own notes; the resume "
+                "overrides anything that differs):\n" + SUPPLEMENTARY_BACKGROUND,
+            )
 
         messages: list[dict[str, str]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -243,9 +276,11 @@ class AnswerEngine:
                 "content": (
                     f"Interview question (category: {classify_question(question)}): "
                     f"{question}\n\n"
-                    "Answer using only the profile and excerpts above. If they do not "
-                    "contain the exact example, answer with the closest documented "
-                    "experience without inventing details."
+                    "Answer as the candidate: what I actually did comes from the "
+                    "profile, background and excerpts; where the question goes beyond "
+                    "them, use the closest documented experience and add the relevant "
+                    "professional knowledge and approach. Never present general "
+                    "knowledge as my own experience, and never invent an example."
                 ),
             }
         )
