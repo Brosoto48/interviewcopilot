@@ -20,6 +20,9 @@ Why it is built this way:
 * Windows are queued without a size limit that would discard audio. If the
   machine cannot keep up, the backlog grows and the UI says "FALLING BEHIND";
   lost audio is reported instead of hidden.
+* Windows from the interviewer (system audio) are transcribed before your own
+  microphone windows. Your speech is not shown and cannot ask a question, so it
+  must never make the interviewer's text wait behind it.
 * Each window is stitched onto the previous one with an overlap-aware merge, so
   a word split by a cut appears once, in order.
 * ``initial_prompt`` repeats the tail of the last sentence, which keeps names
@@ -88,7 +91,12 @@ class AudioWorker(QThread):
         self.hotwords = list(hotwords or [])
 
         self._stop = threading.Event()
-        self._windows: queue.Queue = queue.Queue()
+        # Two queues, so interviewer audio is always served first. The
+        # candidate's own words are only kept for the manual speaker correction.
+        self._windows: dict[str, queue.Queue] = {
+            "interviewer": queue.Queue(),
+            "candidate": queue.Queue(),
+        }
         self._lock = threading.Lock()
         self._segmenters = {
             "interviewer": SpeechSegmenter(),
@@ -114,7 +122,7 @@ class AudioWorker(QThread):
 
     @property
     def backlog_windows(self) -> int:
-        return self._windows.qsize()
+        return sum(store.qsize() for store in self._windows.values())
 
     # -------------------------------------------------------------- capture
     def _ingest(self, speaker: str, samples) -> None:  # noqa: ANN001
@@ -142,10 +150,11 @@ class AudioWorker(QThread):
                 self._enqueue(speaker, window)
 
     def _enqueue(self, speaker: str, window: Window) -> None:
-        if self._windows.qsize() >= MAX_BACKLOG_WINDOWS:
+        target = self._windows[speaker]
+        if self.backlog_windows >= MAX_BACKLOG_WINDOWS:
             # Honest last resort: report it rather than pretend nothing happened.
             try:
-                self._windows.get_nowait()
+                target.get_nowait()
             except queue.Empty:
                 pass
             self._dropped_windows += 1
@@ -157,7 +166,7 @@ class AudioWorker(QThread):
                     f"({self._dropped_seconds:.0f}s) could not be transcribed. "
                     "Switch to a smaller speech model in Settings."
                 )
-        self._windows.put((speaker, window))
+        target.put((speaker, window))
 
     # ------------------------------------------------------------------ run
     def run(self) -> None:  # noqa: C901 - a pipeline, kept linear on purpose
@@ -254,7 +263,7 @@ class AudioWorker(QThread):
         restarts = 0
         while not self._stop.is_set() and not self._model_failed:
             try:
-                speaker, window = self._windows.get(timeout=0.2)
+                speaker, window = self._next_window(0.2)
             except queue.Empty:
                 restarts = self._maybe_restart(system, restarts)
                 self._publish_stats(last_stats)
@@ -263,9 +272,9 @@ class AudioWorker(QThread):
             self._transcribe(speaker, window)
 
             # Drain whatever else is already waiting before reporting progress.
-            while not self._windows.empty():
+            while not self._queues_empty():
                 try:
-                    speaker, window = self._windows.get_nowait()
+                    speaker, window = self._next_window(0.0)
                 except queue.Empty:
                     break
                 self._transcribe(speaker, window)
@@ -285,12 +294,33 @@ class AudioWorker(QThread):
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
             try:
-                speaker, window = self._windows.get(timeout=0.2)
+                speaker, window = self._next_window(0.2)
             except queue.Empty:
                 break
             self._transcribe(speaker, window)
         self._flush_segmenters()
         self._publish_stats(0.0, force=True)
+
+    # ------------------------------------------------------------- scheduling
+    def _queues_empty(self) -> bool:
+        return all(store.empty() for store in self._windows.values())
+
+    def _next_window(self, timeout: float) -> tuple[str, Window]:
+        """The next window to transcribe: the interviewer always goes first.
+
+        Your own speech is never displayed, so transcribing it while the
+        interviewer is talking would only add latency to the text that matters.
+        Candidate windows are still transcribed (that is what makes the manual
+        "that was the interviewer" correction possible), but only when nothing
+        from the interviewer is waiting.
+        """
+        interviewer = self._windows["interviewer"]
+        if interviewer.empty():
+            try:
+                return self._windows["candidate"].get_nowait()
+            except queue.Empty:
+                pass
+        return interviewer.get(timeout=timeout)
 
     def _maybe_restart(self, system, restarts: int) -> int:  # noqa: ANN001
         """Recover when the loopback device disappears (Bluetooth reconnect, ...).
@@ -365,8 +395,8 @@ class AudioWorker(QThread):
             self._check_stalled(now)
             return
 
-        backlog = backlog_seconds(self._windows.qsize(), 8.0)
-        waiting = self._windows.qsize()
+        waiting = self.backlog_windows
+        backlog = backlog_seconds(waiting, 8.0)
         self.stats.emit(
             {
                 "state": self._pace.state(backlog),
